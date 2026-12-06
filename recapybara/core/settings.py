@@ -1,0 +1,305 @@
+import json
+import os
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+from recapybara.core.paths import app_root
+
+APP_NAME = "Recapybara 2.0"
+MAX_RECENT_FOLDERS = 6
+
+DEFAULT_HOTKEYS = {
+    "speech": "Ctrl+1",
+    "screen": "Ctrl+2",
+    "both": "Ctrl+3",
+    "snap": "Ctrl+4",
+    "pause": "Ctrl+Shift+Space",
+    "toggle": "Ctrl+0",
+}
+
+STT_MODES = {"auto": "Groq → ПК", "groq": "Только Groq", "local": "Только ПК"}
+GROQ_MODELS = {"whisper-large-v3": "large-v3", "whisper-large-v3-turbo": "large-v3-turbo"}
+# how often phrases go to Groq: (cut at a short pause after, always cut after) in ms
+GROQ_CHUNKS = {"short": "Чаще", "balanced": "Баланс", "long": "Реже"}
+GROQ_CHUNK_MS = {"short": (2500, 6000), "balanced": (4000, 8000), "long": (7000, 15000)}
+WHISPER_MODELS = {"tiny": "tiny", "base": "base", "small": "small", "medium": "medium", "large-v3-turbo": "turbo"}
+LLM_PROVIDERS = {"claude": "Claude Code", "gemini": "Gemini API"}
+CLAUDE_MODELS = {"sonnet": "Sonnet", "opus": "Opus", "haiku": "Haiku"}
+GEMINI_TIERS = {"auto": "Авто", "free": "Free", "tier1": "Tier 1", "tier2": "Tier 2", "tier3": "Tier 3"}
+GEMINI_TIER_INFO = {
+    "free": "Бесплатный план: без карты, у каждой модели свой небольшой дневной и минутный лимит "
+            "(Pro — самые скупые, Flash-Lite — самые щедрые). Платить ничего не нужно.",
+    "tier1": "Tier 1: к проекту привязана карта (лимит счёта $250). Лимиты заметно выше бесплатных, "
+             "но каждый запрос платный; не больше $10 расходов за 10 минут.",
+    "tier2": "Tier 2: оплачено от $100 и прошло 3 дня с первой оплаты (лимит счёта $2 000). Лимиты высокие, "
+             "запросы платные; до $200 за 10 минут.",
+    "tier3": "Tier 3: оплачено от $1 000 и прошло 30 дней (лимит счёта от $20 000). Лимиты максимальные, "
+             "запросы платные; до $200 за 10 минут.",
+}
+EFFORTS = {"low": "Быстро", "medium": "Баланс", "high": "Тщательно"}
+LANGUAGES = {"uk": "Українська", "ru": "Русский", "en": "English"}
+ANSWER_LANGUAGES = {"": "Как в вопросе", "ru": "Русский", "uk": "Українська", "en": "English"}
+WINDOW_MODES = {"docked": "Закреплено", "floating": "Плавающее"}
+# every position except "center" sticks the window right to the screen edge
+DOCK_POSITIONS = {"top": "По центру, прижато к верху", "center": "По центру экрана, с отступами",
+                  "bottom": "По центру, прижато к низу", "left": "Прижато к левому краю",
+                  "right": "Прижато к правому краю", "top_left": "Левый верхний угол",
+                  "top_right": "Правый верхний угол", "bottom_left": "Левый нижний угол",
+                  "bottom_right": "Правый нижний угол"}
+MINUTE_CHOICES = [1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 0]  # 0 = the whole transcript
+
+
+def app_dir() -> Path:
+    """Per-user folder (%APPDATA%\\Recapybara): fallback for settings when the program folder is read-only."""
+    d = Path(os.environ.get("APPDATA", str(Path.home()))) / APP_NAME
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _writable(folder: Path) -> bool:
+    probe = folder / f".write_test_{os.getpid()}"
+    try:
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def default_materials_dir() -> str:
+    return str(app_root() / "materials")
+
+
+def default_transcript_dir() -> str:
+    return str(app_root() / "transcripts")
+
+
+def default_export_dir() -> str:
+    return str(app_root() / "exports")
+
+
+# Portable paths: folders inside the program folder are saved relative to it ("materials"), so the whole folder
+# can be moved to another drive or computer. A saved outside folder that does not exist there falls back to default.
+PATH_FIELDS = {"materials_dir": default_materials_dir, "transcript_dir": default_transcript_dir,
+               "export_dir": default_export_dir}
+
+
+def _clean_keys(keys, single: str) -> list:
+    """[[name, key]] from settings.json; the single key of older versions becomes «Основной»."""
+    out = []
+    for k in keys if isinstance(keys, list) else []:
+        if isinstance(k, list) and len(k) == 2 and isinstance(k[0], str) and isinstance(k[1], str) and k[1].strip():
+            out.append([k[0].strip() or f"Ключ {len(out) + 1}", k[1].strip()])
+    if not out and single:
+        out = [["Основной", single]]
+    return out
+
+
+def to_portable(path: str) -> str:
+    if not path:
+        return path
+    try:
+        return Path(path).resolve().relative_to(app_root().resolve()).as_posix() or "."
+    except (ValueError, OSError):
+        return path
+
+
+def from_portable(path: str, default) -> str:
+    if not path:
+        return default()
+    p = Path(path)
+    if not p.is_absolute():
+        return str((app_root() / p).resolve())
+    if p.exists():
+        return str(p)
+    return default()
+
+
+@dataclass
+class Settings:
+    loopback_enabled: bool = True
+    loopback_device: str = ""
+    mic_enabled: bool = True
+    mic_device: str = ""
+    whisper_model: str = "small"
+    stt_mode: str = "auto"  # auto: Groq while its free limit lasts, then the PC; groq; local
+    groq_api_key: str = ""  # the active key (kept in sync with groq_keys[groq_key_active])
+    groq_keys: list = field(default_factory=list)  # [[name, key]]: several Groq keys, each its own limits
+    groq_key_active: int = 0
+    groq_auto_key: bool = True  # a key that ran out of its limit hands recognition to the next one
+    # notifications: all | quiet (toasts, but no counter on the bell) | silent (only serious failures pop up)
+    notify_mode: str = "all"
+    groq_model: str = "whisper-large-v3"
+    groq_chunk: str = "balanced"
+    languages: list = field(default_factory=lambda: ["uk", "ru", "en"])
+    math_speech: bool = True
+    math_formulas: bool = True
+    stt_terms: str = ""
+    answer_language: str = ""
+    claude_model: str = "sonnet"
+    claude_effort: str = "low"
+    llm_provider: str = "claude"  # claude (Claude Code subscription) | gemini (Google AI Studio key)
+    gemini_api_key: str = ""  # the active key (kept in sync with gemini_keys[gemini_key_active])
+    gemini_keys: list = field(default_factory=list)  # [[name, key]]: several AI Studio keys, each its own limits
+    gemini_key_active: int = 0
+    gemini_auto_key: bool = True  # a key that ran out of its limit hands the question to the next one
+    gemini_model: str = "gemini-flash-latest"
+    gemini_models: list = field(default_factory=list)  # [[id, name]] from the last key check
+    gemini_tier: str = "auto"  # auto | free | tier1 | tier2 | tier3 (Google has no API to ask the plan)
+    gemini_limits: dict = field(default_factory=dict)  # model -> {"day": n, "minute": n} copied from AI Studio
+    formula_model_claude: str = "sonnet"  # model for «Умные формулы»
+    formula_model_gemini: str = ""  # "" = the lightest Flash-Lite automatically
+    context: str = ""
+    materials_dir: str = field(default_factory=default_materials_dir)
+    materials_recent: list = field(default_factory=list)
+    materials_selected: list = field(default_factory=list)
+    always_on_top: bool = True
+    save_transcript: bool = False
+    transcript_dir: str = field(default_factory=default_transcript_dir)
+    export_dir: str = field(default_factory=default_export_dir)
+    export_open: bool = True
+    hide_from_capture: bool = True
+    close_to_tray: bool = True
+    show_on_answer: bool = True
+    transcript_visible: bool = True
+    opacity: float = 1.0
+    minutes: int = 3
+    hotkeys: dict = field(default_factory=lambda: dict(DEFAULT_HOTKEYS))
+    session_geometry: str = ""
+    tray_hint_shown: bool = False
+    window_mode: str = "docked"  # docked: fixed place, no title bar; floating: normal window
+    dock_position: str = "top"
+    dock_version: int = 1  # 0: settings from before "top" (pinned to the edge) became the default
+    dock_size: list = field(default_factory=list)  # [w, h] of the docked window, empty = default
+    show_bubble: bool = True  # small round button that brings the docked window back
+    bubble_pos: list = field(default_factory=list)  # [x, y], empty = right edge
+    hide_taskbar: bool = False  # no taskbar button while the program runs (tray icon stays)
+    plain_cursor: bool = False  # the mouse pointer never changes over the program (for screen sharing)
+
+    def sync_gemini_key(self) -> None:
+        """gemini_api_key = the active one of gemini_keys (the rest of the program reads only that)."""
+        if self.gemini_keys:
+            self.gemini_key_active = min(max(0, self.gemini_key_active), len(self.gemini_keys) - 1)
+            self.gemini_api_key = self.gemini_keys[self.gemini_key_active][1]
+        else:
+            self.gemini_key_active = 0
+
+    def gemini_key_name(self, index: int | None = None) -> str:
+        i = self.gemini_key_active if index is None else index
+        return self.gemini_keys[i][0] if 0 <= i < len(self.gemini_keys) else ""
+
+    def sync_groq_key(self) -> None:
+        """groq_api_key = the active one of groq_keys."""
+        if self.groq_keys:
+            self.groq_key_active = min(max(0, self.groq_key_active), len(self.groq_keys) - 1)
+            self.groq_api_key = self.groq_keys[self.groq_key_active][1]
+        else:
+            self.groq_key_active = 0
+
+    def groq_key_name(self, index: int | None = None) -> str:
+        i = self.groq_key_active if index is None else index
+        return self.groq_keys[i][0] if 0 <= i < len(self.groq_keys) else ""
+
+    @staticmethod
+    def path() -> Path:
+        """settings.json next to the program (travels with the folder); %APPDATA% if that folder is read-only."""
+        override = os.environ.get("RECAPYBARA_SETTINGS_DIR")  # tests and a second profile
+        if override:
+            Path(override).mkdir(parents=True, exist_ok=True)
+            return Path(override) / "settings.json"
+        portable = app_root() / "settings.json"
+        if portable.exists() or _writable(app_root()):
+            return portable
+        return app_dir() / "settings.json"
+
+    @classmethod
+    def load(cls) -> "Settings":
+        s = cls()
+        path = cls.path()
+        sources = [path]
+        legacy = app_dir() / "settings.json"
+        if not path.exists() and legacy != path and not os.environ.get("RECAPYBARA_SETTINGS_DIR"):
+            sources.append(legacy)  # first start of the portable version: take over the old settings
+        data = {}
+        for src in sources:
+            try:
+                data = json.loads(src.read_text(encoding="utf-8"))
+                break
+            except (OSError, ValueError):
+                continue
+        for f in fields(cls):
+            if f.name in data and isinstance(data[f.name], type(getattr(s, f.name))):
+                setattr(s, f.name, data[f.name])
+        if isinstance(data.get("opacity"), int):
+            s.opacity = float(data["opacity"])
+        s.hotkeys = {**DEFAULT_HOTKEYS, **{k: v for k, v in s.hotkeys.items() if k in DEFAULT_HOTKEYS}}
+        s.languages = [l for l in s.languages if l in LANGUAGES] or list(LANGUAGES)
+        for name, default in PATH_FIELDS.items():
+            setattr(s, name, from_portable(getattr(s, name), default))
+        s.materials_selected = [p for p in s.materials_selected if isinstance(p, str)]
+        recent = []
+        for p in s.materials_recent:
+            if isinstance(p, str):
+                full = from_portable(p, lambda: "")
+                if full and Path(full).is_dir() and full not in recent:
+                    recent.append(full)
+        s.materials_recent = recent[:MAX_RECENT_FOLDERS]
+        if s.whisper_model not in WHISPER_MODELS:
+            s.whisper_model = "small"
+        if s.stt_mode not in STT_MODES:
+            s.stt_mode = "auto"
+        if s.groq_model not in GROQ_MODELS:
+            s.groq_model = "whisper-large-v3"
+        if s.llm_provider not in LLM_PROVIDERS:
+            s.llm_provider = "claude"
+        s.gemini_api_key = s.gemini_api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+        s.gemini_keys = _clean_keys(s.gemini_keys, s.gemini_api_key)
+        s.sync_gemini_key()
+        s.groq_keys = _clean_keys(s.groq_keys, s.groq_api_key.strip())
+        s.sync_groq_key()
+        s.gemini_models = [m for m in s.gemini_models if isinstance(m, list) and len(m) == 2]
+        if not s.gemini_model:
+            s.gemini_model = "gemini-flash-latest"
+        if s.gemini_tier not in GEMINI_TIERS:
+            s.gemini_tier = "auto"
+        if s.formula_model_claude not in CLAUDE_MODELS:
+            s.formula_model_claude = "sonnet"
+        clean = {}
+        for model, lim in s.gemini_limits.items():
+            if isinstance(lim, dict):
+                lim = {k: int(v) for k, v in lim.items() if k in ("day", "minute") and isinstance(v, int) and v > 0}
+                if lim:
+                    clean[str(model)] = lim
+        s.gemini_limits = clean
+        if s.groq_chunk not in GROQ_CHUNKS:
+            s.groq_chunk = "balanced"
+        s.groq_api_key = s.groq_api_key.strip()
+        if not s.groq_api_key:
+            s.groq_api_key = os.environ.get("GROQ_API_KEY", "").strip()
+        if s.claude_model not in CLAUDE_MODELS:
+            s.claude_model = "sonnet"
+        if s.claude_effort not in EFFORTS:
+            s.claude_effort = "low"
+        if s.answer_language not in ANSWER_LANGUAGES:
+            s.answer_language = ""
+        s.opacity = min(1.0, max(0.4, s.opacity))
+        s.minutes = s.minutes if s.minutes in MINUTE_CHOICES else 3
+        if s.window_mode not in WINDOW_MODES:
+            s.window_mode = "docked"
+        if data and data.get("dock_version", 0) < 1:  # the old default "center" floated: pin it to the top
+            if s.dock_position == "center":
+                s.dock_position = "top"
+            s.dock_version = 1
+        if s.dock_position not in DOCK_POSITIONS:
+            s.dock_position = "top"
+        return s
+
+    def save(self) -> None:
+        data = asdict(self)
+        for name in PATH_FIELDS:
+            data[name] = to_portable(data[name])
+        data["materials_recent"] = [to_portable(p) for p in self.materials_recent]
+        path = self.path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)

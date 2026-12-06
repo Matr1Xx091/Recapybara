@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="katex.min.css">
+<script src="katex.min.js"></script>
+<script src="marked.min.js"></script>
+<style>
+  @page { size: A4; margin: 16mm 15mm 18mm; }
+  :root { --text: #1b1e27; --muted: #5b6372; --faint: #8a91a0; --border: #dfe2ea; --accent: #4f5fd6;
+          --soft: #f3f4fb; --code: #2b3270; }
+  html, body { margin: 0; background: #fff; color: var(--text); }
+  body { font: 11pt/1.55 "Segoe UI Variable Text", "Segoe UI", sans-serif; }
+  header.doc { display: flex; align-items: center; gap: 12px; padding-bottom: 12px; margin-bottom: 18px;
+               border-bottom: 2px solid var(--accent); }
+  header.doc img { width: 38px; height: 38px; border-radius: 9px; }
+  header.doc h1 { font-size: 17pt; margin: 0; line-height: 1.15; font-weight: 700; }
+  header.doc .sub { color: var(--muted); font-size: 9.5pt; margin-top: 2px; }
+  .entry { margin: 0 0 22px; }
+  .entry + .entry { border-top: 1px solid var(--border); padding-top: 16px; }
+  .entry.newpage { break-before: page; border-top: none; padding-top: 0; }
+  .meta { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; break-after: avoid; }
+  .num { background: var(--accent); color: #fff; font-weight: 700; font-size: 9pt; border-radius: 6px;
+         padding: 1px 7px; }
+  .kind { font-weight: 650; font-size: 12pt; }
+  .when { color: var(--faint); font-size: 9pt; margin-left: auto; white-space: nowrap; }
+  .question { background: var(--soft); border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0;
+              padding: 7px 11px; margin: 0 0 10px; color: var(--muted); break-inside: avoid; }
+  .question b { color: var(--text); font-weight: 600; }
+  .answer > :first-child { margin-top: 0; }
+  p { margin: 0 0 .6em; orphans: 3; widows: 3; }
+  h1, h2, h3, h4 { margin: .9em 0 .35em; line-height: 1.3; font-weight: 650; break-after: avoid; }
+  .answer h1 { font-size: 13.5pt; } .answer h2 { font-size: 12.5pt; } .answer h3, .answer h4 { font-size: 11.5pt; }
+  ul, ol { margin: .2em 0 .65em; padding-left: 1.4em; }
+  li { margin: .15em 0; }
+  li::marker { color: var(--accent); }
+  strong { font-weight: 650; }
+  a { color: var(--accent); text-decoration: none; }
+  hr { border: none; border-top: 1px solid var(--border); margin: .9em 0; }
+  blockquote { margin: .6em 0; padding: .1em .9em; border-left: 3px solid var(--border); color: var(--muted); }
+  code { font-family: "Cascadia Code", Consolas, monospace; font-size: .88em; background: var(--soft);
+         border: 1px solid var(--border); border-radius: 4px; padding: .05em .3em; color: var(--code); }
+  pre { background: #f7f8fc; border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
+        white-space: pre-wrap; line-height: 1.45; break-inside: avoid; }
+  pre code { background: none; border: none; padding: 0; }
+  table { border-collapse: collapse; margin: .5em 0 .8em; font-size: .95em; break-inside: avoid; }
+  th, td { border: 1px solid var(--border); padding: 4px 9px; text-align: left; vertical-align: top; }
+  th { background: var(--soft); font-weight: 600; }
+  .katex { font-size: 1.08em; }
+  .katex-display { margin: .6em 0; break-inside: avoid; }
+  .rawmath { font-family: "Cambria Math", Cambria, serif; font-style: italic; color: var(--code); }
+  .error { color: #b3261e; background: #fdf0ef; border: 1px solid #f3c7c3; border-radius: 8px; padding: 8px 11px; }
+  footer.doc { margin-top: 26px; color: var(--faint); font-size: 8.5pt; text-align: center; }
+</style>
+</head>
+<body>
+<div id="doc"></div>
+<script>
+  marked.setOptions({ gfm: true, breaks: true });
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  function tex(src, display) {
+    try { return katex.renderToString(src, { displayMode: display, throwOnError: true, strict: 'ignore', output: 'html' }); }
+    catch (e) { return '<span class="rawmath">' + esc(src) + '</span>'; }
+  }
+  function toHtml(md) {
+    const store = [];
+    const put = (v) => { store.push(v); return '⁣M' + (store.length - 1) + 'M⁣'; };
+    const code = [];
+    md = md.replace(/```[\s\S]*?(```|$)|`[^`\n]+`/g, (m) => { code.push(m); return '⁣C' + (code.length - 1) + 'C⁣'; });
+    md = md.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (m, a, b) => put(tex(a ?? b, true)));
+    md = md.replace(/\\\(([\s\S]+?)\\\)|\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (m, a, b) => put(tex(a ?? b, false)));
+    md = md.replace(/⁣C(\d+)C⁣/g, (m, i) => code[+i]);
+    return marked.parse(md).replace(/⁣M(\d+)M⁣/g, (m, i) => store[+i]);
+  }
+  function inline(text) {  // questions may contain $...$ too
+    return esc(text).replace(/\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (m, a) => tex(a.replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>').replace(/&amp;/g, '&'), false));
+  }
+  // data: {title, subtitle, icon, footer, pageBreaks, entries: [{n, kind, time, seconds, note, md, error}]}
+  window.renderDoc = function (data) {
+    window.__ready = false;
+    let html = '<header class="doc">' + (data.icon ? '<img src="' + esc(data.icon) + '">' : '') +
+      '<div><h1>' + inline(data.title) + '</h1><div class="sub">' + esc(data.subtitle) + '</div></div></header>';
+    data.entries.forEach((e, i) => {
+      html += '<section class="entry' + (data.pageBreaks && i > 0 ? ' newpage' : '') + '">' +
+        '<div class="meta"><span class="num">' + e.n + '</span><span class="kind">' + esc(e.kind) + '</span>' +
+        '<span class="when">' + esc(e.time) + (e.seconds ? ' · ответ за ' + e.seconds + ' с' : '') + '</span></div>' +
+        (e.note ? '<div class="question"><b>Вопрос:</b> ' + inline(e.note) + '</div>' : '') +
+        '<div class="answer">' + (e.md ? toHtml(e.md) : '') + '</div>' +
+        (e.error ? '<div class="error">' + esc(e.error) + '</div>' : '') + '</section>';
+    });
+    html += '<footer class="doc">' + esc(data.footer || '') + '</footer>';
+    document.getElementById('doc').innerHTML = html;
+    document.title = data.title.replace(/\$/g, '');
+    const imgs = Array.from(document.images).map((im) => im.complete ? Promise.resolve() :
+      new Promise((r) => { im.onload = im.onerror = r; }));
+    Promise.all([document.fonts.ready, ...imgs]).then(() => setTimeout(() => { window.__ready = true; }, 150));
+    return true;
+  };
+  window.__loaded = true;
+</script>
+</body>
+</html>

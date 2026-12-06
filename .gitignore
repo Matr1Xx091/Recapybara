@@ -1,0 +1,19 @@
+# Личные данные и ключи: не публиковать
+settings.json
+*_usage_*.json
+errors.log
+*.log
+
+# Данные пользователя
+materials/
+transcripts/
+exports/
+models/
+
+# Сборка и окружение
+.venv/
+build/
+dist/
+*.exe
+__pycache__/
+*.pyc

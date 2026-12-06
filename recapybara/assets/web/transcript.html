@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="katex.min.css">
+<script src="katex.min.js"></script>
+<script src="copyclean.js" defer></script>
+<style>
+  :root { --bg: #171a20; --text: #e8eaee; --muted: #8b93a1; --faint: #5d6472; --partial: #6f7684;
+          --them: #5cc8ff; --me: #ffb35c; --accent: #7c8cff; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body { font: 13.5px/1.55 "Segoe UI Variable Text", "Segoe UI", sans-serif; padding: 4px 14px 10px; }
+  ::selection { background: #3b4580; }
+  ::-webkit-scrollbar { width: 10px; }
+  ::-webkit-scrollbar-thumb { background: #3a4150; border-radius: 5px; border: 3px solid var(--bg); }
+  .line { display: grid; grid-template-columns: auto auto 1fr; column-gap: 8px; padding: 3px 0; align-items: baseline; }
+  .time { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .who { font-weight: 600; }
+  .them .who { color: var(--them); } .me .who { color: var(--me); }
+  .text { overflow-wrap: anywhere; min-width: 0; overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; }
+  .text::-webkit-scrollbar { height: 6px; }
+  .rawmath { font-family: "Cambria Math", "Cambria", serif; font-style: italic; color: #c9d1ff; }
+  .merged-in { animation: glow 1.6s ease-out; }
+  .partial .who, .partial .text { color: var(--partial); }
+  .partial .text { font-style: italic; }
+  .partial .text::after { content: " …"; }
+  .katex { font-size: 1.08em; }
+  .fmt .text { animation: glow 1.6s ease-out; border-radius: 4px; }
+  @keyframes glow { from { background: rgba(124,140,255,.22); } to { background: transparent; } }
+  .empty { color: var(--faint); text-align: center; margin-top: 26px;
+           user-select: none; -webkit-user-select: none; cursor: default; }
+  .orig { display: none; }
+  .line:hover .orig { display: block; grid-column: 3; color: var(--faint); font-size: 11.5px; }
+</style>
+</head>
+<body>
+<div id="lines"><div class="empty">Здесь появится расшифровка речи…</div></div>
+<div id="partials"></div>
+<script>
+  const lines = document.getElementById('lines'), partials = document.getElementById('partials');
+  const LABEL = { them: 'Они', me: 'Я' };
+  const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  function withMath(text) {
+    const parts = text.split(/(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)/g);
+    return parts.map((p) => {
+      const display = p.startsWith('$$');
+      if (p.length > 2 && p.startsWith('$') && p.endsWith('$')) {
+        const src = display ? p.slice(2, -2) : p.slice(1, -1);
+        try { return katex.renderToString(src, { displayMode: false, throwOnError: true, strict: 'ignore' }); }
+        catch (e) { return '<span class="rawmath">' + esc(src) + '</span>'; }
+      }
+      return esc(p);
+    }).join('');
+  }
+  function stick(fn) {
+    const el = document.scrollingElement;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30, top = el.scrollTop;
+    fn();
+    el.scrollTop = atBottom ? el.scrollHeight : top;
+  }
+  function row(cls, time, src, html) {
+    const d = document.createElement('div');
+    d.className = 'line ' + src + ' ' + cls;
+    d.innerHTML = '<span class="time">' + esc(time) + '</span><span class="who">' + LABEL[src] +
+                  '</span><span class="text">' + html + '</span>';
+    return d;
+  }
+  function addFinal(id, time, src, text) {
+    stick(() => {
+      const empty = lines.querySelector('.empty'); if (empty) empty.remove();
+      const d = row('', time, src, withMath(text));
+      d.id = 'u' + id;
+      lines.appendChild(d);
+      const p = document.getElementById('p-' + src); if (p) p.remove();
+    });
+  }
+  function updateLine(id, text, original) {
+    const d = document.getElementById('u' + id);
+    if (!d) return;
+    stick(() => {
+      d.querySelector('.text').innerHTML = withMath(text) + '<span class="orig">' + esc(original) + '</span>';
+      d.classList.remove('fmt'); void d.offsetWidth; d.classList.add('fmt');
+      d.title = 'Распознано: ' + original;
+    });
+  }
+  function removeLine(id) {
+    const d = document.getElementById('u' + id);
+    if (d) stick(() => d.remove());
+  }
+  function setPartial(src, time, text) {
+    stick(() => {
+      let p = document.getElementById('p-' + src);
+      if (!text) { if (p) p.remove(); return; }
+      const empty = lines.querySelector('.empty'); if (empty) empty.remove();
+      const d = row('partial', time, src, withMath(text));
+      d.id = 'p-' + src;
+      if (p) p.replaceWith(d); else partials.appendChild(d);
+    });
+  }
+  function clearAll() {
+    lines.innerHTML = '<div class="empty">Здесь появится расшифровка речи…</div>';
+    partials.innerHTML = '';
+  }
+</script>
+</body>
+</html>

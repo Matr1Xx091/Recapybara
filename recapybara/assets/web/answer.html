@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="katex.min.css">
+<script src="katex.min.js"></script>
+<script src="marked.min.js"></script>
+<script src="copyclean.js" defer></script>
+<style>
+  :root {
+    --bg: #171a20; --text: #e8eaee; --muted: #8b93a1; --faint: #5d6472; --border: #2a2f39;
+    --surface: #1e222a; --accent: #7c8cff; --code: #c9d1ff; --warn: #ffcc66; --error: #ff7b7b; --ok: #5fe0a0;
+  }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body { font: 14.5px/1.6 "Segoe UI Variable Text", "Segoe UI", sans-serif; padding: 14px 18px 18px; }
+  ::selection { background: #3b4580; }
+  ::-webkit-scrollbar { width: 10px; }
+  ::-webkit-scrollbar-thumb { background: #3a4150; border-radius: 5px; border: 3px solid var(--bg); }
+  ::-webkit-scrollbar-track { background: transparent; }
+  #content > :first-child { margin-top: 0; }
+  p { margin: 0 0 .65em; }
+  p, li { overflow-wrap: anywhere; overflow-x: auto; overflow-y: hidden; padding-bottom: 1px; }
+  .rawmath { font-family: "Cambria Math", "Cambria", serif; font-style: italic; color: #c9d1ff; }
+  strong { color: #fff; font-weight: 650; }
+  h1, h2, h3, h4 { margin: .9em 0 .4em; line-height: 1.3; font-weight: 650; }
+  h1 { font-size: 1.3em; } h2 { font-size: 1.18em; } h3, h4 { font-size: 1.05em; }
+  ul, ol { margin: .2em 0 .7em; padding-left: 1.4em; }
+  li { margin: .18em 0; }
+  li::marker { color: var(--accent); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 1em 0; }
+  blockquote { margin: .6em 0; padding: .1em .9em; border-left: 3px solid var(--accent); color: var(--muted); }
+  code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; background: var(--surface);
+         border: 1px solid var(--border); border-radius: 5px; padding: .08em .35em; color: var(--code); }
+  pre { background: #12151a; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+        overflow-x: auto; line-height: 1.45; }
+  pre code { background: none; border: none; padding: 0; color: #d8dcef; }
+  table { border-collapse: collapse; margin: .5em 0 .8em; font-size: .95em; display: block; overflow-x: auto; }
+  th, td { border: 1px solid var(--border); padding: 5px 10px; text-align: left; }
+  th { background: var(--surface); font-weight: 600; }
+  .katex { font-size: 1.12em; }
+  .katex-display { margin: .7em 0; padding: 4px 0; overflow-x: auto; overflow-y: hidden; }
+  .caret { display: inline-block; width: 7px; height: 1.05em; vertical-align: -2px; margin-left: 2px;
+           background: var(--accent); border-radius: 2px; animation: blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .msg { border-radius: 10px; padding: 10px 12px; white-space: pre-wrap; border: 1px solid var(--border);
+         background: var(--surface); }
+  .msg.warn { color: var(--warn); border-color: #5a4a26; background: #211d13; }
+  .msg.error { color: var(--error); border-color: #5c2c2c; background: #231616; }
+  .placeholder, .thinking { user-select: none; -webkit-user-select: none; cursor: default; }
+  .placeholder { color: var(--faint); text-align: center; margin-top: 12%; line-height: 1.9; }
+  .placeholder b { color: var(--muted); font-weight: 600; }
+  kbd { font: 12px "Segoe UI"; background: var(--surface); border: 1px solid var(--border); border-bottom-width: 2px;
+        border-radius: 5px; padding: 1px 6px; color: var(--muted); }
+  .thinking { color: var(--muted); display: flex; align-items: center; gap: 10px; }
+  .dots { display: inline-flex; align-items: center; flex: none; }
+  .dots span { display: inline-block; width: 7px; height: 7px; margin-right: 4px; border-radius: 50%;
+               background: var(--accent); animation: pulse 1.2s infinite ease-in-out; }
+  .dots span:nth-child(2) { animation-delay: .15s; } .dots span:nth-child(3) { animation-delay: .3s; }
+  @keyframes pulse { 0%, 80%, 100% { opacity: .25; transform: scale(.8); } 40% { opacity: 1; transform: scale(1); } }
+</style>
+</head>
+<body>
+<div id="content"></div>
+<script>
+  marked.setOptions({ gfm: true, breaks: true });
+  const content = document.getElementById('content');
+
+  function nearBottom() {
+    const el = document.scrollingElement;
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  }
+  function keepScroll(fn, forceBottom) {
+    const el = document.scrollingElement, stick = forceBottom || nearBottom(), top = el.scrollTop;
+    fn();
+    el.scrollTop = stick ? el.scrollHeight : top;
+  }
+  function tex(src, display) {
+    try { return katex.renderToString(src, { displayMode: display, throwOnError: true, strict: 'ignore' }); }
+    catch (e) {
+      const s = src.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+      return '<span class="rawmath">' + s + '</span>';
+    }
+  }
+  function toHtml(md) {
+    const store = [];
+    const put = (v) => { store.push(v); return '⁣M' + (store.length - 1) + 'M⁣'; };
+    const code = [];
+    md = md.replace(/```[\s\S]*?(```|$)|`[^`\n]+`/g, (m) => { code.push(m); return '⁣C' + (code.length - 1) + 'C⁣'; });
+    md = md.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (m, a, b) => put(tex(a ?? b, true)));
+    md = md.replace(/\\\(([\s\S]+?)\\\)|\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (m, a, b) => put(tex(a ?? b, false)));
+    md = md.replace(/⁣C(\d+)C⁣/g, (m, i) => code[+i]);
+    let html = marked.parse(md);
+    html = html.replace(/⁣M(\d+)M⁣/g, (m, i) => store[+i]);
+    return html;
+  }
+  function render(md, streaming, toTop) {
+    keepScroll(() => { content.innerHTML = toHtml(md) + (streaming ? '<span class="caret"></span>' : ''); }, false);
+    if (toTop) document.scrollingElement.scrollTop = 0;
+  }
+  function message(kind, text) {
+    const d = document.createElement('div');
+    d.className = 'msg ' + kind;
+    d.textContent = text;
+    keepScroll(() => { content.innerHTML = ''; content.appendChild(d); }, false);
+  }
+  function appendMessage(kind, text) {
+    const d = document.createElement('div');
+    d.className = 'msg ' + kind;
+    d.style.marginTop = '10px';
+    d.textContent = text;
+    keepScroll(() => content.appendChild(d), true);
+  }
+  function thinking(text) {
+    content.innerHTML = '<div class="thinking"><span class="dots"><span></span><span></span><span></span></span>' +
+      '<span class="thinking-text"></span></div>';
+    content.querySelector('.thinking-text').textContent = text;
+  }
+  function placeholder(html) { content.innerHTML = '<div class="placeholder">' + html + '</div>'; }
+</script>
+</body>
+</html>

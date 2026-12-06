@@ -1,0 +1,342 @@
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtWidgets import (QComboBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit, QScrollArea,
+                               QSizePolicy, QSplitter, QVBoxLayout, QWidget)
+
+from recapybara.core.settings import MINUTE_CHOICES
+from recapybara.ui import icons, theme
+from recapybara.ui.answer_view import AnswerView
+from recapybara.ui.controls import AskButton, ElidedLabel, StatusDot, tool_button
+from recapybara.ui.transcript_view import TranscriptView
+
+PLACEHOLDER = ("<b>Спросите {ai}</b><br>"
+               "<kbd>{speech}</kbd> по речи &nbsp; <kbd>{screen}</kbd> по экрану &nbsp; <kbd>{both}</kbd> по речи и экрану"
+               "<br>или напишите вопрос в поле выше"
+               "<br><kbd>{snap}</kbd> сохранит скрин в контекст без ответа")
+THUMBS_SHOWN = 6
+
+
+class ShotThumb(QLabel):
+    """Context screenshot thumbnail. A click switches it: chosen (goes with the next question) ⇄ not chosen;
+    an already seen one is chosen again."""
+
+    clicked = Signal()
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+
+
+class ThumbStrip(QScrollArea):
+    """A row of thumbnails that scrolls sideways (mouse wheel or the arrows) when there are many."""
+
+    overflow = Signal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        inner = QWidget()
+        self.row = QHBoxLayout(inner)
+        self.row.setContentsMargins(0, 0, 0, 0)
+        self.row.setSpacing(4)
+        self.row.addStretch(1)
+        self.setWidget(inner)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(34)
+        self.horizontalScrollBar().rangeChanged.connect(lambda _a, b: self.overflow.emit(b > 0))
+
+    def wheelEvent(self, e) -> None:
+        d = e.angleDelta().y() or e.angleDelta().x()
+        bar = self.horizontalScrollBar()
+        bar.setValue(bar.value() - d // 2)
+        e.accept()
+
+    def step(self, direction: int) -> None:
+        bar = self.horizontalScrollBar()
+        bar.setValue(bar.value() + direction * 120)
+
+    def to_end(self) -> None:
+        QTimer.singleShot(0, lambda: self.horizontalScrollBar().setValue(self.horizontalScrollBar().maximum()))
+
+
+class MinutesBox(QComboBox):
+    """How many last minutes of the transcript go to Claude; 0 = all of it."""
+
+    valueChanged = Signal(int)
+
+    def __init__(self, minutes: int, parent=None):
+        super().__init__(parent)
+        for m in MINUTE_CHOICES:
+            self.addItem("всё" if m == 0 else f"{m} мин", m)
+        self.setItemData(self.count() - 1, "Весь транскрипт с начала записи", Qt.ItemDataRole.ToolTipRole)
+        self.setFixedWidth(88)
+        self.setMaxVisibleItems(len(MINUTE_CHOICES))
+        self.setToolTip("Сколько последних минут транскрипта отправлять ассистенту вместе с вопросом.\n"
+                        "«всё» — весь транскрипт с начала записи")
+        self.setValue(minutes)
+        self.currentIndexChanged.connect(lambda _i: self.valueChanged.emit(self.value()))
+
+    def value(self) -> int:
+        return int(self.currentData() or 0)
+
+    def setValue(self, minutes: int) -> None:
+        i = self.findData(minutes)
+        self.setCurrentIndex(i if i >= 0 else self.findData(3))
+
+
+def plural_shots(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} скрин"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return f"{n} скрина"
+    return f"{n} скринов"
+
+
+class SessionPage(QWidget):
+    ask = Signal(str)
+    send_note = Signal()
+    stop = Signal()
+    copy = Signal()
+    new_dialog = Signal()
+    history = Signal(int)
+    copy_transcript = Signal()
+    clear_transcript = Signal()
+    snap = Signal()
+    clear_shots = Signal()
+    export = Signal()
+    resend_shot = Signal(int)  # index in the full shot list: show this screenshot to the assistant again
+
+    def __init__(self, minutes: int, parent=None):
+        super().__init__(parent)
+        self.ai = "Claude"
+        self._keys: dict = {}
+        self._shots: list[dict] = []
+
+        # transcript card
+        self.transcript_card = QFrame()
+        self.transcript_card.setObjectName("card")
+        tl = QVBoxLayout(self.transcript_card)
+        tl.setContentsMargins(4, 8, 4, 4)
+        tl.setSpacing(2)
+        th = QHBoxLayout()
+        th.setContentsMargins(10, 0, 4, 0)
+        tt = QLabel("Транскрипт")
+        tt.setObjectName("cardTitle")
+        self.transcript_info = QLabel()
+        self.transcript_info.setObjectName("faint")
+        copy_tr = tool_button("copy", "Скопировать весь транскрипт", size=15)
+        copy_tr.clicked.connect(self.copy_transcript)
+        clear_tr = tool_button("trash", "Начать заново: очистить транскрипт и ответы", size=15)
+        clear_tr.clicked.connect(self.clear_transcript)
+        th.addWidget(tt)
+        th.addWidget(self.transcript_info, 1)
+        th.addWidget(copy_tr)
+        th.addWidget(clear_tr)
+        self.transcript = TranscriptView()
+        tl.addLayout(th)
+        tl.addWidget(self.transcript, 1)
+
+        # ask bar
+        self.ask_btns = {
+            "speech": AskButton("message", "По речи"),
+            "screen": AskButton("monitor", "По экрану"),
+            "both": AskButton("layers", "Речь + экран"),
+        }
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for mode, b in self.ask_btns.items():
+            b.clicked.connect(lambda _=False, m=mode: self.ask.emit(m))
+            row.addWidget(b)
+        self.snap_btn = AskButton("camera", "Скрин", compact=True)
+        self.snap_btn.clicked.connect(self.snap)
+        row.addWidget(self.snap_btn)
+
+        # saved context screenshots
+        self.shots_strip = QWidget()
+        sl = QHBoxLayout(self.shots_strip)
+        sl.setContentsMargins(2, 0, 0, 0)
+        sl.setSpacing(6)
+        cam = QLabel()
+        cam.setPixmap(icons.pixmap("camera", theme.MUTED, 15))
+        self.shots_label = QLabel()
+        self.shots_label.setObjectName("faint")
+        self.strip = ThumbStrip()
+        self.shots_left = tool_button("left", "Листать скрины назад", size=13)
+        self.shots_right = tool_button("right", "Листать скрины вперёд", size=13)
+        self.shots_left.clicked.connect(lambda: self.strip.step(-1))
+        self.shots_right.clicked.connect(lambda: self.strip.step(1))
+        for b in (self.shots_left, self.shots_right):
+            b.setFixedSize(20, 28)
+            b.hide()
+        self.strip.overflow.connect(lambda on: (self.shots_left.setVisible(on), self.shots_right.setVisible(on)))
+        self.clear_shots_btn = clear_shots = tool_button("trash", "", size=15)
+        clear_shots.clicked.connect(self.clear_shots)
+        sl.addWidget(cam)
+        sl.addWidget(self.shots_label)
+        sl.addWidget(self.shots_left)
+        sl.addWidget(self.strip, 1)
+        sl.addWidget(self.shots_right)
+        sl.addWidget(clear_shots)
+        self.shots_strip.hide()
+        self.minutes = MinutesBox(minutes)
+        self.note = QLineEdit()
+        self.note.setObjectName("ask")
+        self.note.setPlaceholderText("Свой вопрос или уточнение… (Enter)")
+        self.note.setClearButtonEnabled(True)
+        self.note.returnPressed.connect(self.send_note)
+        send = tool_button("send", "Отправить вопрос вместе с транскриптом", color=theme.ACCENT)
+        send.clicked.connect(self.send_note)
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        row2.addWidget(self.minutes)
+        row2.addWidget(self.note, 1)
+        row2.addWidget(send)
+
+        # answer card
+        answer_card = QFrame()
+        answer_card.setObjectName("card")
+        al = QVBoxLayout(answer_card)
+        al.setContentsMargins(4, 6, 4, 4)
+        al.setSpacing(0)
+        ah = QHBoxLayout()
+        ah.setContentsMargins(10, 0, 2, 2)
+        ah.setSpacing(2)
+        self.state_dot = StatusDot(theme.FAINT)
+        self.state = ElidedLabel("Ответ", min_chars=8)  # shrinks with «…»: never runs under the model pill
+        self.state.setObjectName("muted")
+        self.prev_btn = tool_button("left", "Предыдущий ответ", size=15)
+        self.hist_label = QLabel()
+        self.hist_label.setObjectName("faint")
+        self.next_btn = tool_button("right", "Следующий ответ", size=15)
+        self.prev_btn.clicked.connect(lambda: self.history.emit(-1))
+        self.next_btn.clicked.connect(lambda: self.history.emit(1))
+        self.stop_btn = tool_button("stop", "Остановить ответ", color=theme.ERROR, size=15)
+        self.stop_btn.clicked.connect(self.stop)
+        copy = tool_button("copy", "Копировать ответ", size=15)
+        copy.clicked.connect(self.copy)
+        self.export_btn = tool_button("export", "Экспорт в PDF: этот ответ или все ответы сессии", size=15)
+        self.export_btn.clicked.connect(self.export)
+        new = tool_button("rotate", "Новый диалог: ассистент забудет прошлые вопросы, но не материалы", size=15)
+        new.clicked.connect(self.new_dialog)
+        # which model answered: a small pill right after the status line
+        self.model_tag = QLabel()
+        self.model_tag.setStyleSheet(f"color: {theme.MUTED}; border: 1px solid {theme.BORDER_STRONG}; "
+                                     "border-radius: 8px; padding: 0px 7px; font-size: 8.5pt;")
+        self.model_tag.hide()
+        self.model_tag.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        ah.addWidget(self.state_dot)
+        ah.addSpacing(6)
+        ah.addWidget(self.state, 1)
+        ah.addWidget(self.model_tag)
+        ah.addSpacing(4)
+        for w in (self.prev_btn, self.hist_label, self.next_btn, self.stop_btn, copy, self.export_btn, new):
+            ah.addWidget(w)
+        self.answer = AnswerView()
+        al.addLayout(ah)
+        al.addWidget(self.answer, 1)
+
+        middle = QWidget()
+        ml = QVBoxLayout(middle)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.setSpacing(8)
+        ml.addLayout(row)
+        ml.addLayout(row2)
+        ml.addWidget(self.shots_strip)
+        ml.addWidget(answer_card, 1)
+
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.addWidget(self.transcript_card)
+        self.splitter.addWidget(middle)
+        self.splitter.setStretchFactor(0, 4)
+        self.splitter.setStretchFactor(1, 6)
+        self.splitter.setChildrenCollapsible(False)
+        self.transcript_card.setMinimumHeight(90)
+        middle.setMinimumHeight(240)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 4, 12, 12)
+        lay.addWidget(self.splitter)
+        self.set_busy(False)
+        self.set_history(0, 0)
+        self.set_ai(self.ai)
+
+    def set_shots(self, shots: list[dict]) -> None:
+        """shots: [{"thumb": QPixmap, "time": "HH:MM:SS", "state": "pending" | "seen" | "off"}], oldest first."""
+        row = self.strip.row
+        while row.count() > 1:  # the last item is the stretch
+            w = row.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        grew = len(shots) > len(self._shots)
+        self._shots = shots
+        for i, s in enumerate(shots):
+            t = ShotThumb()
+            t.setPixmap(s["thumb"])
+            t.setCursor(Qt.CursorShape.PointingHandCursor)
+            state = s["state"]
+            if state == "pending":
+                t.setStyleSheet(f"border: 1px solid {theme.ACCENT}; border-radius: 3px;")
+                t.setToolTip(f"Скрин {s['time']} · уйдёт со следующим вопросом.\n"
+                             "Нажмите, чтобы не отправлять его")
+            elif state == "seen":
+                t.setStyleSheet(f"border: 1px solid {theme.BORDER_STRONG}; border-radius: 3px;")
+                t.setToolTip(f"Скрин {s['time']} · {self.ai} уже видел.\nНажмите, чтобы он посмотрел на него "
+                             "ещё раз со следующим вопросом")
+            else:
+                t.setStyleSheet(f"border: 1px dashed {theme.BORDER_STRONG}; border-radius: 3px;")
+                fx = QGraphicsOpacityEffect(t)
+                fx.setOpacity(0.35)
+                t.setGraphicsEffect(fx)
+                t.setToolTip(f"Скрин {s['time']} · не выбран, не отправится.\nНажмите, чтобы снова выбрать")
+            t.clicked.connect(lambda i=i: self.resend_shot.emit(i))
+            row.insertWidget(row.count() - 1, t)
+        waiting = sum(s["state"] == "pending" for s in shots)
+        text = plural_shots(len(shots))
+        if waiting:
+            text += f" · {waiting} ждут"
+        self.shots_label.setText(text)
+        self.shots_label.setToolTip(f"{plural_shots(len(shots))}, со следующим вопросом уйдут: {waiting}")
+        self.shots_strip.setVisible(bool(shots))
+        if grew:
+            self.strip.to_end()
+
+    def set_ai(self, name: str) -> None:
+        """Texts that name the assistant (Claude or Gemini)."""
+        self.ai = name
+        self.snap_btn.setToolTip(f"Скрин в контекст: сохранить экран без ответа.\n{name} учтёт его в следующих ответах")
+        self.clear_shots_btn.setToolTip(f"Очистить скрины: {name} перестанет на них опираться")
+        self.set_hotkeys(self._keys)
+        if self._shots:
+            self.set_shots(self._shots)
+
+    def set_hotkeys(self, keys: dict) -> None:
+        self._keys = dict(keys)
+        self.snap_btn.set_hotkey(keys.get("snap", ""))
+        for mode, b in self.ask_btns.items():
+            b.set_hotkey(keys.get(mode, ""))
+        self.answer.placeholder(PLACEHOLDER.format(ai=self.ai, **{m: keys.get(m) or "—"
+                                                                  for m in ("speech", "screen", "both", "snap")}))
+
+    def set_busy(self, busy: bool) -> None:
+        self.stop_btn.setVisible(busy)
+
+    def set_state(self, text: str, color: str = theme.FAINT) -> None:
+        self.state.setText(text)
+        self.state.setToolTip(text)
+        self.state_dot.set_color(color)
+
+    def set_model(self, text: str, tip: str = "") -> None:
+        self.model_tag.setText(text)
+        self.model_tag.setToolTip(tip)
+        self.model_tag.setVisible(bool(text))
+
+    def set_history(self, index: int, total: int) -> None:
+        many = total > 1
+        for w in (self.prev_btn, self.next_btn, self.hist_label):
+            w.setVisible(many)
+        self.hist_label.setText(f"{index + 1}/{total}")
+        self.prev_btn.setEnabled(index > 0)
+        self.next_btn.setEnabled(index < total - 1)
