@@ -65,7 +65,7 @@ class ZoomWindow(QWidget):
     def _picture(self, m: dict) -> QImage | None:
         if m.get("png"):
             img = QImage()
-            img.loadFromData(base64.b64decode(m["png"]), "PNG")
+            img.loadFromData(base64.b64decode(m["png"]))  # PNG from Python, JPEG for a screenshot
             return img if not img.isNull() else None
         r = m.get("rect")
         if not (isinstance(r, list) and len(r) == 4):

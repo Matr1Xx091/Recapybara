@@ -73,6 +73,7 @@
            transition: opacity .15s, transform .15s; pointer-events: none; }
   #toast.on { opacity: 1; transform: translate(-50%, 0); }
   .err { color: #ffcc66; padding: 30px; text-align: center; }
+  #pan.settle { transition: transform .26s cubic-bezier(.2, .8, .2, 1); }
 </style>
 </head>
 <body>
@@ -106,7 +107,7 @@
     catch (e) { return esc(src); }
   };
   Graphics.config({ theme: 'dark', tex });
-  const KIND = { plot: 'График', mermaid: 'Схема', svg: 'Рисунок', py: 'Python' };
+  const KIND = { plot: 'График', mermaid: 'Схема', svg: 'Рисунок', py: 'Python', shot: 'Скрин' };
   const stage = $('stage'), view = $('view'), tip = $('tip');
   let figs = [], idx = 0, cur = null, renderSeq = 0;
 
@@ -137,6 +138,8 @@
         cur.orig = JSON.stringify(Array.isArray(spec) ? { series: spec } : spec);
         cur.spec = JSON.parse(cur.orig);
         drawPlot();
+        // the view of the plot may wander only around its own picture (see plotLimits)
+        cur.home = zoomable() ? { x: rangeOf('x'), y: rangeOf('y') } : null;
         const pie = cur.model && cur.model.kind === 'pie';
         hint(pie ? ['<b>Наведите</b> на сектор — значение и доля'] :
           cur.model && cur.model.categorical ? ['<b>Наведите</b> на столбец — значения'] :
@@ -150,6 +153,11 @@
         const r = Graphics.svgClean(f.src);
         setTitle(r.title); showStatic(r.svg);
         hint(['<b>Колесо</b> — масштаб', '<b>Перетащите</b> — сдвиг', '<b>Двойной клик</b> — вписать']);
+      } else if (f.type === 'shot') {  // a screenshot from the strip under the question field
+        cur.images = [f.b64];
+        setTitle(f.title || '');
+        showStatic('<img src="data:image/jpeg;base64,' + f.b64 + '">');
+        hint(['<b>Колесо</b> — масштаб', '<b>Перетащите</b> — сдвиг', '<b>Двойной клик</b> — вписать', '<b>← →</b> — другие скрины']);
       } else if (f.type === 'py') {
         cur.images = f.images || [];
         const t = (f.src.match(/^\s*#\s*(?:title|название)\s*:\s*(.+)$/im) || [])[1];
@@ -314,6 +322,58 @@
   }
   const zoomable = () => cur && cur.type === 'plot' && cur.model && cur.model.kind === 'xy' && !cur.model.categorical;
 
+  // ---------------- limits: nothing flies away, an overshoot springs back ----------------
+  const clampV = (v, [a, b]) => Math.min(b, Math.max(a, v));
+  const rubber = (v, [a, b]) => v < a ? a - (a - v) * 0.3 : v > b ? b + (v - b) * 0.3 : v;
+  // a plot: the view stays within half a picture width/height around the original (at least half of the original
+  // stays in sight), zooming out stops at twice the original, zooming in at 1/10000 of it
+  function plotLimits() {
+    const h = cur && cur.home;
+    if (!h) return null;
+    const sx = h.x[1] - h.x[0], sy = h.y[1] - h.y[0], ex = sx / 2, ey = sy / 2;
+    return { x: [h.x[0] - ex, h.x[1] + ex], y: [h.y[0] - ey, h.y[1] + ey], mx: sx / 1e4, my: sy / 1e4 };
+  }
+  function fitRange(r, lim, minSpan, soft) {
+    let [a, b] = r, span = b - a;
+    if (span >= lim[1] - lim[0]) return lim.slice();
+    if (span < minSpan) { const c = (a + b) / 2; a = c - minSpan / 2; b = c + minSpan / 2; span = minSpan; }
+    if (a < lim[0]) { a = soft ? rubber(a, lim) : lim[0]; b = a + span; }
+    else if (b > lim[1]) { b = soft ? rubber(b, lim) : lim[1]; a = b - span; }
+    return [a, b];
+  }
+  // a picture: it cannot be made smaller than it fits, and no more than a small margin of empty space shows at an
+  // edge; a picture smaller than the window stays in the middle
+  function staticBounds(sc) {
+    const [w, h] = cur.nat, W = stage.clientWidth, H = stage.clientHeight, m = 24, cw = w * sc, ch = h * sc;
+    return { bx: cw <= W - 2 * m ? [(W - cw) / 2, (W - cw) / 2] : [W - m - cw, m],
+             by: ch <= H - 2 * m ? [(H - ch) / 2, (H - ch) / 2] : [H - m - ch, m] };
+  }
+  function settle(kind) {
+    if (!cur) return;
+    if (kind === 'static' && cur.nat) {
+      const { bx, by } = staticBounds(cur.s), tx = clampV(cur.tx, bx), ty = clampV(cur.ty, by);
+      if (tx === cur.tx && ty === cur.ty) return;
+      const pan = $('pan');
+      pan.classList.add('settle');
+      cur.tx = tx; cur.ty = ty; applyPan();
+      setTimeout(() => pan.classList.remove('settle'), 280);
+    } else if (kind === 'plot' && zoomable()) {
+      const lim = plotLimits();
+      if (!lim) return;
+      const x0 = rangeOf('x'), y0 = rangeOf('y');
+      const x1 = fitRange(x0, lim.x, lim.mx, false), y1 = fitRange(y0, lim.y, lim.my, false);
+      if (x1[0] === x0[0] && x1[1] === x0[1] && y1[0] === y0[0] && y1[1] === y0[1]) return;
+      const t0 = performance.now();
+      const step = (now) => {
+        if (drag) return;
+        const k = Math.min(1, (now - t0) / 240), e = 1 - Math.pow(1 - k, 3);
+        setRange(x0.map((v, i) => v + (x1[i] - v) * e), y0.map((v, i) => v + (y1[i] - v) * e));
+        if (k < 1) requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    }
+  }
+
   // ---------------- static pictures: fit, wheel zoom at the cursor, drag to pan ----------------
   function showStatic(html) {
     view.innerHTML = '<div id="pan">' + html + '</div>';
@@ -333,8 +393,8 @@
   }
   function fitStatic() {
     const [w, h] = cur.nat, sw = stage.clientWidth - 40, sh = stage.clientHeight - 30;
-    const s = Math.min(sw / w, sh / h, cur.type === 'py' ? 2 : 3.2);
-    cur.s = s; cur.tx = (stage.clientWidth - w * s) / 2; cur.ty = (stage.clientHeight - h * s) / 2;
+    const s = Math.min(sw / w, sh / h, cur.type === 'py' ? 2 : cur.type === 'shot' ? 1 : 3.2);
+    cur.s = cur.fit = s; cur.tx = (stage.clientWidth - w * s) / 2; cur.ty = (stage.clientHeight - h * s) / 2;
     applyPan();
   }
   function applyPan() {
@@ -356,8 +416,14 @@
         if (!drag) return;
         if (drag.kind === 'plot') {
           const m = cur.model, dx = (e.clientX - drag.x) / m.pw * (drag.xr[1] - drag.xr[0]), dy = (e.clientY - drag.y) / m.ph * (drag.yr[1] - drag.yr[0]);
-          setRange([drag.xr[0] - dx, drag.xr[1] - dx], [drag.yr[0] + dy, drag.yr[1] + dy]);
-        } else { cur.tx = drag.tx + e.clientX - drag.x; cur.ty = drag.ty + e.clientY - drag.y; applyPan(); }
+          let xr = [drag.xr[0] - dx, drag.xr[1] - dx], yr = [drag.yr[0] + dy, drag.yr[1] + dy];
+          const lim = plotLimits();
+          if (lim) { xr = fitRange(xr, lim.x, lim.mx, true); yr = fitRange(yr, lim.y, lim.my, true); }
+          setRange(xr, yr);
+        } else {
+          const { bx, by } = staticBounds(cur.s);
+          cur.tx = rubber(drag.tx + e.clientX - drag.x, bx); cur.ty = rubber(drag.ty + e.clientY - drag.y, by); applyPan();
+        }
       });
       return;
     }
@@ -370,7 +436,12 @@
     else if (cur.type !== 'plot' && cur.nat) drag = { kind: 'static', x: e.clientX, y: e.clientY, tx: cur.tx, ty: cur.ty };
     if (drag) { stage.classList.add('dragging'); hideTip(); e.preventDefault(); }
   });
-  window.addEventListener('mouseup', () => { drag = null; stage.classList.remove('dragging'); });
+  window.addEventListener('mouseup', () => {
+    const d = drag;
+    drag = null;
+    stage.classList.remove('dragging');
+    if (d) settle(d.kind);  // pulled past the edge: slide back
+  });
   stage.addEventListener('wheel', (e) => {
     if (!cur) return;
     e.preventDefault();
@@ -378,14 +449,17 @@
     if (zoomable()) {
       const m = cur.model, [px, py] = mouse(e);
       const xv = m.x0 + (px - m.L) / m.pw * (m.x1 - m.x0), yv = m.y0 + (m.T + m.ph - py) / m.ph * (m.y1 - m.y0);
-      const nx = [xv - (xv - m.x0) * f, xv + (m.x1 - xv) * f], ny = [yv - (yv - m.y0) * f, yv + (m.y1 - yv) * f];
+      let nx = [xv - (xv - m.x0) * f, xv + (m.x1 - xv) * f], ny = [yv - (yv - m.y0) * f, yv + (m.y1 - yv) * f];
       if (nx[1] - nx[0] < 1e-9 || nx[1] - nx[0] > 1e9) return;
+      const lim = plotLimits();
+      if (lim) { nx = fitRange(nx, lim.x, lim.mx, false); ny = fitRange(ny, lim.y, lim.my, false); }
       setRange(nx, ny);
       hoverPlot(e);
     } else if (cur.nat) {
       const b = stage.getBoundingClientRect(), mx = e.clientX - b.left, my = e.clientY - b.top;
-      const ns = Math.max(0.1, Math.min(12, cur.s / f)), k = ns / cur.s;
-      cur.tx = mx - (mx - cur.tx) * k; cur.ty = my - (my - cur.ty) * k; cur.s = ns;
+      const fit = cur.fit || cur.s, ns = Math.max(fit, Math.min(Math.max(fit * 10, 4), cur.s / f)), k = ns / cur.s;
+      const { bx, by } = staticBounds(ns);
+      cur.tx = clampV(mx - (mx - cur.tx) * k, bx); cur.ty = clampV(my - (my - cur.ty) * k, by); cur.s = ns;
       applyPan();
     }
   }, { passive: false });
@@ -420,7 +494,7 @@
     if (!cur) return;
     hideTip();
     const name = ($('title').textContent || KIND[cur.type] || 'Рисунок').trim();
-    if (cur.type === 'py' && cur.images && cur.images.length) { host({ op, png: cur.images[0], name }); return; }
+    if ((cur.type === 'py' || cur.type === 'shot') && cur.images && cur.images.length) { host({ op, png: cur.images[0], name }); return; }
     requestAnimationFrame(() => requestAnimationFrame(() => {
       const s = stage.getBoundingClientRect(), l = $('legend').getBoundingClientRect();
       const bottom = $('legend').innerHTML ? l.bottom : s.bottom;

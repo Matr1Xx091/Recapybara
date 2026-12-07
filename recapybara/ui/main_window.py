@@ -49,6 +49,7 @@ DOCK_GAP_CENTER = 40  # vertical gap when the window is centred vertically
 SETTINGS_MIN_WIDTH = 440
 SESSION_MIN_WIDTH = 500  # narrower squeezes the answer buttons and the header
 MAX_CONTEXT_SHOTS = 12
+
 RECAP_ENTRIES = 12
 RECAP_CHARS = 12_000
 SETUP_SIZE = QSize(640, 880)
@@ -374,6 +375,8 @@ class MainWindow(QWidget):
         self.page.snap.connect(self.snap_context)
         self.page.clear_shots.connect(self.clear_shots)
         self.page.resend_shot.connect(self.resend_shot)
+        self.page.open_shot.connect(self.open_shot)
+        self.page.shot_open = self.settings.shot_open
         self.page.set_ai(self._ai())
         self.page.export.connect(self.export_answers)
         self.page.minutes.valueChanged.connect(self._on_minutes)
@@ -578,6 +581,7 @@ class MainWindow(QWidget):
         self._refresh_shots()
         self.page.set_history(0, 0)
         self.page.set_hotkeys(s.hotkeys)
+        self.page.clear_answer()
         self.page.set_state("Ответ")
         self.pin_btn.blockSignals(True)
         self.pin_btn.setChecked(s.always_on_top)
@@ -640,6 +644,9 @@ class MainWindow(QWidget):
         self.settings_page.apply_to(s)
         s.save()
         self.settings_page.devices.stop_tests()
+        if self.page.shot_open != s.shot_open:
+            self.page.shot_open = s.shot_open
+            self._refresh_shots()
         if old_provider != s.llm_provider:
             if self._active_entry:
                 self.stop_answer()
@@ -1116,6 +1123,7 @@ class MainWindow(QWidget):
         self._forget_before = 0
         self.page.set_history(0, 0)
         self.page.set_hotkeys(self.settings.hotkeys)
+        self.page.clear_answer()
         self.page.set_state("Ответ")
         self.claude.restart()
         self._refresh_shots()
@@ -1181,7 +1189,7 @@ class MainWindow(QWidget):
         elif detail.startswith("начат новый диалог"):
             self.banner.show_message(f"{self._ai()} начал новый диалог: контекст разросся. Материалы остаются.", "info", 6000)
         self.claude_chip.set(text, color, tip)
-        if self._active_entry and state == WARMING:
+        if self._active_entry and state == WARMING and self.history and                 self.history[self.view_index] is self._active_entry:
             self.page.answer.thinking(f"{self._ai()} дочитывает материалы, вопрос отправится следом…")
 
     # ================= usage =================
@@ -1546,6 +1554,7 @@ class MainWindow(QWidget):
         self._show_window_for_answer()
         self.page.answer.thinking("Делаю скриншот…" if with_screen else f"{self._ai()} думает…")
         q = {"transcript": transcript, "header": header, "minutes": minutes, "note": note, "asked": asked,
+             "title": entry["title"],
              "lang": claude_cli.answer_language(self.settings.answer_language, note, transcript)}
         if with_screen:
             threading.Thread(target=self._grab, args=(rid,), daemon=True).start()
@@ -1572,6 +1581,8 @@ class MainWindow(QWidget):
         self._send(meta[1], b64)
 
     def _send(self, q: dict, b64: str | None) -> None:
+        if b64:  # the screen of «По экрану» / «Речь + экран» joins the strip like a saved screenshot
+            self._add_shot(b64, datetime.now().strftime("%H:%M:%S"), ask=q.get("title", ""))
         content = claude_cli.build_question(q["transcript"], q["minutes"], b64, q["note"], q["header"], q["lang"],
                                             context_shots=len(self.shots), asked=q.get("asked", ""))
         if self.claude.state != WARMING:
@@ -1717,6 +1728,9 @@ class MainWindow(QWidget):
             QTimer.singleShot(50, self._apply_window_prefs)
 
     def stop_answer(self) -> None:
+        for s in self.shots:
+            if s["dialog"] == -1:
+                s["dialog"] = 0
         if self._active_entry:
             self._request_id += 1
             self.claude.cancel()
@@ -1835,22 +1849,28 @@ class MainWindow(QWidget):
         if err:
             self.banner.show_message(f"Не удалось сделать скриншот: {err}", "error", 8000)
             return
-        img = QImage.fromData(base64.b64decode(b64), "JPEG")
-        thumb = QPixmap.fromImage(img.scaledToHeight(30, Qt.TransformationMode.SmoothTransformation))
-        self.shots.append({"b64": b64, "time": stamp, "thumb": thumb, "dialog": 0})
-        dropped = len(self.shots) > MAX_CONTEXT_SHOTS
-        if dropped:
-            del self.shots[0]
-        self._refresh_shots()
+        dropped = self._add_shot(b64, stamp)
         text = f"Скрин {stamp} сохранён в контекст. {self._ai()} учтёт его в следующем ответе."
         if dropped:
             text += f" Хранятся последние {MAX_CONTEXT_SHOTS}, самый старый убран."
         self.banner.show_message(text, "info", 3500)
 
+    def _add_shot(self, b64: str, stamp: str, ask: str = "") -> bool:
+        """ask: the title of the answer this screen was taken for («По экрану», «Речь + экран»); such a shot goes
+        inside its own question (dialog -1 until it is sent) and is marked in the strip. True: the oldest was dropped."""
+        img = QImage.fromData(base64.b64decode(b64), "JPEG")
+        thumb = QPixmap.fromImage(img.scaledToHeight(30, Qt.TransformationMode.SmoothTransformation))
+        self.shots.append({"b64": b64, "time": stamp, "thumb": thumb, "dialog": -1 if ask else 0, "ask": ask})
+        dropped = len(self.shots) > MAX_CONTEXT_SHOTS
+        if dropped:
+            del self.shots[0]
+        self._refresh_shots()
+        return dropped
+
     def clear_shots(self) -> None:
         if not self.shots:
             return
-        if any(s["dialog"] == self.claude.dialog for s in self.shots):
+        if any(s["dialog"] in (self.claude.dialog, -1) for s in self.shots):
             self._shots_cleared = True  # Claude has seen some of them: tell it to drop them
         self.shots.clear()
         self._refresh_shots()
@@ -1859,6 +1879,8 @@ class MainWindow(QWidget):
     def _shot_state(self, s: dict) -> str:
         if s.get("off"):
             return "off"
+        if s["dialog"] == -1:  # going out right now, inside its own question
+            return "seen"
         return "seen" if s["dialog"] == self.claude.dialog and self.claude.asked > 0 else "pending"
 
     def resend_shot(self, index: int) -> None:
@@ -1868,6 +1890,8 @@ class MainWindow(QWidget):
             return
         s = self.shots[index]
         state = self._shot_state(s)
+        # remembered for a moment: a double click (open large) puts this switch back
+        self._last_toggle = (index, time.monotonic(), {k: s.get(k) for k in ("off", "dialog", "again", "was_seen")})
         if state == "pending":
             s["off"] = True
             msg = f"Скрин {s['time']} не выбран: со следующим вопросом не уйдёт. Нажмите ещё раз, чтобы вернуть."
@@ -1879,11 +1903,31 @@ class MainWindow(QWidget):
         if state == "seen":
             s["was_seen"] = True
         self._refresh_shots()
-        self.banner.show_message(msg, "info", 3000)
+        self.banner.show_message(msg, "info", 3000, log=False)
+
+    def open_shot(self, index: int) -> None:
+        """Double click on a thumbnail: the screenshot in the large view; ← → go through the others."""
+        if not 0 <= index < len(self.shots):
+            return
+        last = getattr(self, "_last_toggle", None)
+        if last and last[0] == index and time.monotonic() - last[1] < 1.0:  # undo the first click of the double
+            shot = self.shots[index]
+            for k, v in last[2].items():
+                if v is None:
+                    shot.pop(k, None)
+                else:
+                    shot[k] = v
+            self._last_toggle = None
+            self._refresh_shots()
+            self.banner.dismiss()
+        figs = [{"type": "shot", "b64": s["b64"],
+                 "title": (f"Скрин из ответа «{s['ask']}» · {s['time']}" if s.get("ask") else f"Скрин в контекст · {s['time']}")}
+                for s in self.shots]
+        self.page.answer.open_zoom(figs, index)
 
     def _refresh_shots(self) -> None:
-        self.page.set_shots([{"thumb": s["thumb"], "time": s["time"], "state": self._shot_state(s)}
-                             for s in self.shots])
+        self.page.set_shots([{"thumb": s["thumb"], "time": s["time"], "state": self._shot_state(s),
+                              "ask": s.get("ask", "")} for s in self.shots])
 
     def _history_recap(self) -> str:
         items = []
@@ -1914,13 +1958,16 @@ class MainWindow(QWidget):
             if recap:
                 blocks.append({"type": "text", "text": "Продолжение этой же сессии: диалог был перезапущен. "
                                "Прошлые вопросы пользователя и твои ответы, опирайся на них:\n\n" + recap})
-            send = [s for s in self.shots if not s.get("off")]
+            send = [s for s in self.shots if not s.get("off") and s["dialog"] != -1]
         else:
-            send = [s for s in self.shots if s["dialog"] != d and not s.get("off")]
+            send = [s for s in self.shots if s["dialog"] not in (d, -1) and not s.get("off")]
             if self._shots_cleared:
                 blocks.append({"type": "text", "text": "Пользователь очистил ранее сохранённые скриншоты контекста: "
                                "больше не опирайся на них."})
         self._shots_cleared = False
+        for s in self.shots:
+            if s["dialog"] == -1:  # goes inside the question being sent now
+                s["dialog"] = d
         if send:
             blocks.append({"type": "text", "text": f"Скриншоты контекста, которые пользователь сохранил без вопроса "
                            f"({len(send)}, по времени):"})

@@ -15,15 +15,74 @@ PLACEHOLDER = ("<b>Спросите {ai}</b><br>"
 THUMBS_SHOWN = 6
 
 
+# a screenshot taken for an answer: colour and icons of its button («По экрану» / «Речь + экран»)
+SHOT_KINDS = {"По экрану": ("#ffcc66", ("monitor",)), "Речь + экран": ("#5fe0a0", ("mic", "monitor"))}
+
+
+def shot_color(ask: str) -> str:
+    return SHOT_KINDS.get(ask, SHOT_KINDS["По экрану"])[0] if ask else theme.ACCENT
+
+
+def _shot_pixmap(thumb, ask: str, state: str):
+    """A screenshot taken for an answer gets a coloured band on the left with the icons of its button: a screen for
+    «По экрану», a microphone over a screen for «Речь + экран». Grey while it is not going with the next question.
+    A saved «Скрин в контекст» stays a plain picture."""
+    if not ask:
+        return thumb
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPixmap
+    from recapybara.ui import icons
+    color, names = SHOT_KINDS.get(ask, SHOT_KINDS["По экрану"])
+    ratio = QGuiApplication.instance().devicePixelRatio() or 1.0  # sharp icons on a scaled screen
+    tr = thumb.devicePixelRatio() or 1.0
+    w, h = thumb.width() / tr, thumb.height() / tr
+    band = 20
+    pm = QPixmap(int((w + band) * ratio), int(h * ratio))
+    pm.setDevicePixelRatio(ratio)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    path = QPainterPath()
+    path.addRoundedRect(0, 0, band + 4, h, 3, 3)
+    p.fillPath(path, QColor(color if state == "pending" else "#5d6270"))
+    p.drawPixmap(QRectF(band, 0, w, h), thumb, QRectF(thumb.rect()))
+    ink = "#111318" if state == "pending" else "#d5d8de"
+    if len(names) == 1:
+        ic = 15
+        p.drawPixmap(QRectF((band - ic) / 2, (h - ic) / 2, ic, ic), icons.pixmap(names[0], ink, ic, 2.3),
+                     QRectF(0, 0, ic * ratio, ic * ratio))
+    else:
+        ic = 12
+        gap = 1
+        top = (h - 2 * ic - gap) / 2
+        for k, name in enumerate(names):
+            p.drawPixmap(QRectF((band - ic) / 2, top + k * (ic + gap), ic, ic), icons.pixmap(name, ink, ic, 2.4),
+                         QRectF(0, 0, ic * ratio, ic * ratio))
+    p.end()
+    return pm
+
+
 class ShotThumb(QLabel):
     """Context screenshot thumbnail. A click switches it: chosen (goes with the next question) ⇄ not chosen;
     an already seen one is chosen again."""
 
     clicked = Signal()
+    opened = Signal()  # double click: look at the screenshot large
+
+    def __init__(self, can_open: bool = False, parent=None):
+        super().__init__(parent)
+        self.can_open = can_open
 
     def mousePressEvent(self, e) -> None:
+        # a click switches the screenshot at once; if it turns out to be a double click, the program puts the
+        # switch back (MainWindow.open_shot), so there is no waiting for a possible second click
         if e.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
+
+    def mouseDoubleClickEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton and self.can_open:
+            self.opened.emit()
 
 
 class ThumbStrip(QScrollArea):
@@ -46,7 +105,13 @@ class ThumbStrip(QScrollArea):
         self.setWidget(inner)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(34)
-        self.horizontalScrollBar().rangeChanged.connect(lambda _a, b: self.overflow.emit(b > 0))
+        self._stick = False
+        self.horizontalScrollBar().rangeChanged.connect(self._on_range)
+
+    def _on_range(self, _lo: int, hi: int) -> None:
+        self.overflow.emit(hi > 0)
+        if self._stick:  # a new screenshot arrived: keep the newest one in sight
+            self.horizontalScrollBar().setValue(hi)
 
     def wheelEvent(self, e) -> None:
         d = e.angleDelta().y() or e.angleDelta().x()
@@ -59,7 +124,13 @@ class ThumbStrip(QScrollArea):
         bar.setValue(bar.value() + direction * 120)
 
     def to_end(self) -> None:
-        QTimer.singleShot(0, lambda: self.horizontalScrollBar().setValue(self.horizontalScrollBar().maximum()))
+        """Scrolls to the newest thumbnail. The width grows only once the new thumbnail is laid out, so the strip
+        follows every range change for a moment instead of scrolling once too early."""
+        self._stick = True
+        bar = self.horizontalScrollBar()
+        for ms in (0, 60, 200):
+            QTimer.singleShot(ms, lambda: bar.setValue(bar.maximum()))
+        QTimer.singleShot(400, lambda: setattr(self, "_stick", False))
 
 
 class MinutesBox(QComboBox):
@@ -108,11 +179,13 @@ class SessionPage(QWidget):
     clear_shots = Signal()
     export = Signal()
     resend_shot = Signal(int)  # index in the full shot list: show this screenshot to the assistant again
+    open_shot = Signal(int)  # double click on a thumbnail: open it large
 
     def __init__(self, minutes: int, parent=None):
         super().__init__(parent)
         self.ai = "Claude"
         self._keys: dict = {}
+        self.shot_open = True  # «Открывать скрин двойным кликом»
         self._shots: list[dict] = []
 
         # transcript card
@@ -161,8 +234,15 @@ class SessionPage(QWidget):
         sl.setSpacing(6)
         cam = QLabel()
         cam.setPixmap(icons.pixmap("camera", theme.MUTED, 15))
+        # two lines of a constant width: «5 скринов» over «2 ждут», so the thumbnails never shift when it changes
         self.shots_label = QLabel()
         self.shots_label.setObjectName("faint")
+        self.shots_label.setTextFormat(Qt.TextFormat.RichText)
+        self.shots_label.setStyleSheet("font-size: 11px;")
+        f = self.shots_label.font()
+        f.setPixelSize(11)
+        from PySide6.QtGui import QFontMetrics
+        self.shots_label.setFixedWidth(QFontMetrics(f).horizontalAdvance("12 скринов") + 6)
         self.strip = ThumbStrip()
         self.shots_left = tool_button("left", "Листать скрины назад", size=13)
         self.shots_right = tool_button("right", "Листать скрины вперёд", size=13)
@@ -170,6 +250,9 @@ class SessionPage(QWidget):
         self.shots_right.clicked.connect(lambda: self.strip.step(1))
         for b in (self.shots_left, self.shots_right):
             b.setFixedSize(20, 28)
+            sp = b.sizePolicy()
+            sp.setRetainSizeWhenHidden(True)  # the arrows appearing must not shift the thumbnails
+            b.setSizePolicy(sp)
             b.hide()
         self.strip.overflow.connect(lambda on: (self.shots_left.setVisible(on), self.shots_right.setVisible(on)))
         self.clear_shots_btn = clear_shots = tool_button("trash", "", size=15)
@@ -273,31 +356,32 @@ class SessionPage(QWidget):
         grew = len(shots) > len(self._shots)
         self._shots = shots
         for i, s in enumerate(shots):
-            t = ShotThumb()
-            t.setPixmap(s["thumb"])
+            t = ShotThumb(self.shot_open)
             t.setCursor(Qt.CursorShape.PointingHandCursor)
-            state = s["state"]
-            if state == "pending":
-                t.setStyleSheet(f"border: 1px solid {theme.ACCENT}; border-radius: 3px;")
-                t.setToolTip(f"Скрин {s['time']} · уйдёт со следующим вопросом.\n"
-                             "Нажмите, чтобы не отправлять его")
-            elif state == "seen":
-                t.setStyleSheet(f"border: 1px solid {theme.BORDER_STRONG}; border-radius: 3px;")
-                t.setToolTip(f"Скрин {s['time']} · {self.ai} уже видел.\nНажмите, чтобы он посмотрел на него "
-                             "ещё раз со следующим вопросом")
-            else:
-                t.setStyleSheet(f"border: 1px dashed {theme.BORDER_STRONG}; border-radius: 3px;")
+            state, ask = s["state"], s.get("ask", "")
+            t.setPixmap(_shot_pixmap(s["thumb"], ask, state))
+            # only a screenshot that will go with the next question is lit; seen and switched off ones are dim
+            lit = shot_color(ask)
+            t.setStyleSheet(f"border: 1px {'dashed' if state == 'off' else 'solid'} "
+                            f"{lit if state == 'pending' else theme.BORDER}; border-radius: 4px;")
+            if state != "pending":
                 fx = QGraphicsOpacityEffect(t)
-                fx.setOpacity(0.35)
+                fx.setOpacity(0.5 if state == "seen" else 0.3)
                 t.setGraphicsEffect(fx)
-                t.setToolTip(f"Скрин {s['time']} · не выбран, не отправится.\nНажмите, чтобы снова выбрать")
+            what = f"Скрин из ответа «{ask}» · {s['time']}" if ask else f"Скрин {s['time']}"
+            t.setToolTip(what + " · " + {
+                "pending": "уйдёт со следующим вопросом.\nНажмите, чтобы не отправлять его",
+                "seen": (f"{self.ai} уже видел его в этом ответе" if ask else f"{self.ai} уже видел") +
+                        ".\nНажмите, чтобы он посмотрел на него ещё раз со следующим вопросом",
+                "off": "не выбран, не отправится.\nНажмите, чтобы снова выбрать"}[state])
             t.clicked.connect(lambda i=i: self.resend_shot.emit(i))
+            t.opened.connect(lambda i=i: self.open_shot.emit(i))
+            if self.shot_open:
+                t.setToolTip(t.toolTip() + "\nДвойной клик — открыть крупно")
             row.insertWidget(row.count() - 1, t)
         waiting = sum(s["state"] == "pending" for s in shots)
-        text = plural_shots(len(shots))
-        if waiting:
-            text += f" · {waiting} ждут"
-        self.shots_label.setText(text)
+        self.shots_label.setText(f"{plural_shots(len(shots))}<br>" + (
+            f"<span style='color:{theme.ACCENT}'>{waiting} ждут</span>" if waiting else "0 ждут"))
         self.shots_label.setToolTip(f"{plural_shots(len(shots))}, со следующим вопросом уйдут: {waiting}")
         self.shots_strip.setVisible(bool(shots))
         if grew:
@@ -317,8 +401,15 @@ class SessionPage(QWidget):
         self.snap_btn.set_hotkey(keys.get("snap", ""))
         for mode, b in self.ask_btns.items():
             b.set_hotkey(keys.get(mode, ""))
-        self.answer.placeholder(PLACEHOLDER.format(ai=self.ai, **{m: keys.get(m) or "—"
-                                                                  for m in ("speech", "screen", "both", "snap")}))
+        self.answer.placeholder(self._placeholder_html())
+
+    def _placeholder_html(self) -> str:
+        keys = self._keys
+        return PLACEHOLDER.format(ai=self.ai, **{m: keys.get(m) or "—" for m in ("speech", "screen", "both", "snap")})
+
+    def clear_answer(self) -> None:
+        """An empty answer panel with the «Спросите…» hint (new session, «Начать заново»)."""
+        self.answer.placeholder(self._placeholder_html(), force=True)
 
     def set_busy(self, busy: bool) -> None:
         self.stop_btn.setVisible(busy)

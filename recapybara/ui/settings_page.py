@@ -277,6 +277,11 @@ class SettingsPage(QScrollArea):
                                  "заканчивались неровно справа, как раньше. Действует и в экспорте PDF.")
         self.justify.toggled.connect(lambda v: self.window_pref.emit("answer_justify", v))
         answers.body.addWidget(self.justify)
+        self.shot_open = SwitchRow("Открывать скрин двойным кликом", s.shot_open,
+                                   "Двойной клик по скрину в ленте под полем вопроса открывает его крупно, как "
+                                   "рисунок: масштаб колесом, сдвиг, стрелки листают скрины, «Копировать» и "
+                                   "«Сохранить». Одиночный клик, как и раньше, выбирает, уйдёт ли скрин с вопросом.")
+        answers.body.addWidget(self.shot_open)
 
         # recognition
         rec = Card("Распознавание речи", icon_name="list")
@@ -832,6 +837,7 @@ class SettingsPage(QScrollArea):
         s.answer_graphics = self.answer_graphics.isChecked()
         s.auto_answer = self.auto_answer.isChecked()
         s.answer_justify = self.justify.isChecked()
+        s.shot_open = self.shot_open.isChecked()
         s.auto_answer_source = self.auto_source.value() or "them"
         s.math_formulas = self.math_formulas.isChecked()
         s.stt_terms = self.terms.text().strip()
@@ -888,6 +894,7 @@ class SettingsPage(QScrollArea):
         self.answer_graphics.setChecked(s.answer_graphics)
         self.auto_answer.setChecked(s.auto_answer)
         self.justify.setChecked(s.answer_justify)
+        self.shot_open.setChecked(s.shot_open)
         self.auto_source.set_value(s.auto_answer_source)
         self.auto_box.setVisible(s.auto_answer)
         self.math_formulas.setChecked(s.math_formulas)

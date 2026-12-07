@@ -140,6 +140,7 @@ class Settings:
     claude_effort: str = "low"
     answer_graphics: bool = True  # the assistant may draw charts, diagrams and pictures in answers
     answer_justify: bool = True  # answer text stretched to the full width (False: lines end ragged on the right)
+    shot_open: bool = True  # a double click on a screenshot in the strip opens it large
     auto_answer: bool = False  # answer by itself when a question is heard in the transcript
     auto_answer_source: str = "them"  # them (sound of the computer) | all | me (microphone)
     llm_provider: str = "claude"  # claude (Claude Code subscription) | gemini (Google AI Studio key)
