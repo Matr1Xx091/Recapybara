@@ -16,6 +16,14 @@
   }
 
   function cleanFragment(root) {
+    // pictures are copied as their source code block, a "drawing..." card is skipped
+    root.querySelectorAll('.gfx-loading').forEach((x) => x.remove());
+    root.querySelectorAll('figure.gfx').forEach((f) => {
+      const code = f.querySelector('.gfx-src code');
+      const pre = document.createElement('pre');
+      pre.textContent = code ? '```' + (f.dataset.lang || '') + '\n' + code.textContent + '\n```' : '';
+      f.replaceWith(pre);
+    });
     root.querySelectorAll('.orig, .caret, .katex-mathml').forEach((x) => {
       // .katex-mathml is removed only after its TeX was taken (see below)
       if (!x.classList.contains('katex-mathml')) x.remove();

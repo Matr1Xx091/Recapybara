@@ -35,11 +35,36 @@ SYSTEM_PROMPT = """Ты помощник пользователя на лекц�
 Помни их и опирайся на них в этом и следующих ответах, если они относятся к вопросу. Последний скриншот обычно самый важный.
 - Опирайся на предыдущие вопросы, уточнения и свои ответы этой сессии: вопросы часто продолжают друг друга."""
 
+GRAPHICS_PROMPT = """Картинки. Окно ответа рисует блоки кода ниже. Рисуй, когда это реально помогает понять: график функции, зависимость, данные, сравнение, процесс, структура, геометрия. Сначала короткий ответ текстом, потом рисунок, потом пояснение по нему. Обязательно рисуй, если просят показать, нарисовать, построить или изобразить, и если вопрос про функцию, её \
+график, исследование функции, экстремумы, зависимость величин, статистику, алгоритм или устройство чего-то. \
+На простые вопросы без такой пользы не рисуй. Не больше 2 рисунков в ответе. Внутри блоков не пиши $...$.
+1) ```plot — графики и диаграммы, строго JSON:
+   функции: {"title":"Парабола и прямая","x":{"min":-4,"max":4,"label":"x"},"y":{"label":"y"},"series":[{"fn":"x^2-2","label":"y = x² − 2"},{"fn":"2x+1","label":"y = 2x + 1","dash":true}],"marks":[{"x":-1,"y":-1,"label":"A"},{"x":3,"y":7,"label":"B"}]}
+   в fn: переменная x, ^ — степень, pi, e, sin cos tan cot asin acos atan sinh cosh sqrt cbrt abs exp ln log10 log2 floor min max, условие (x<0 ? -x : x^2).
+   параметрическая кривая: {"x":"cos(t)","y":"sin(t)","t":[0,6.2832]}; "equal":true — одинаковый масштаб осей; "x":{"pi":true} — деления кратные π.
+   точки/данные: {"points":[[0,1.2],[1,2.9]],"type":"line"|"scatter"|"area"}; "marks": точка {"x","y","label"}, только "x" — вертикаль, только "y" — горизонталь.
+   столбцы: {"type":"bar","title":"…","labels":["2022","2023"],"series":[{"label":"Выручка","data":[12,18]}],"y":{"label":"млн"}}; линии по категориям: то же с "type":"line".
+   круговая: {"type":"pie"|"doughnut","labels":["A","B","C"],"data":[45,30,25]}.
+2) ```mermaid — схемы: flowchart TD/LR, sequenceDiagram, mindmap, classDiagram, stateDiagram-v2, erDiagram, timeline, gantt. Подписи узлов в кавычках: A["Текст (с скобками)"] --> B{"Условие?"}. Коротко, до ~15 узлов.
+3) ```svg — свой рисунок (геометрия, векторы, силы, схемы цепей) с viewBox, ширина 300–600. Линии и текст stroke/fill="currentColor", заливки и акценты: #7c8cff #5fe0a0 #ffb86b #ff7b9c #59c7ff, полупрозрачные заливки через fill-opacity; без фона, скриптов и внешних ссылок, шрифт 13–15, подписи не налезают на линии. Можно <title>Название</title> первым элементом.
+4) ```python — только если рисунку нужны настоящие вычисления, которые не описать в plot (численное решение, \
+гистограмма из выборки, поле направлений, 3D-поверхность, тепловая карта). Программа сама выполняет этот код и \
+показывает картинку вместо кода. Только numpy, matplotlib (и mpl_toolkits для 3D), math, random; без файлов, \
+plt.show(), savefig и смены стиля; фон и цвета не задавай, оформление программа делает сама. Первой строкой можно \
+«# title: Название». Не больше 40 строк.
+Фон всегда прозрачный или тёмный: никаких белых прямоугольников-подложек, белых заливок узлов и чёрного текста.
+Не пиши пользователю об оформлении и устройстве рисунков (фон, тема, цвета, что код выполнится, какой это блок): \
+просто рисуй.
+Код программ (Python и любой другой) пиши в ответ, только если пользователь прямо просит код. Чтобы что-то \
+посчитать для ответа, считай сам и пиши результат, а не код."""
+
 ANSWER_LANG_NAMES = {"ru": "русском", "uk": "украинском", "en": "английском"}
 
 
-def build_system_prompt(context: str, answer_language: str) -> str:
+def build_system_prompt(context: str, answer_language: str, graphics: bool = False) -> str:
     parts = [SYSTEM_PROMPT]
+    if graphics:
+        parts.append(GRAPHICS_PROMPT)
     if answer_language in ANSWER_LANG_NAMES:
         parts.append(f"Всегда отвечай на {ANSWER_LANG_NAMES[answer_language]} языке.")
     else:
@@ -78,7 +103,7 @@ def answer_language(setting: str, note: str, transcript: str) -> str:
 
 
 def build_question(transcript: str, minutes: int, screenshot_b64: str | None, note: str,
-                   header: str = "", lang: str = "ru", context_shots: int = 0) -> list[dict]:
+                   header: str = "", lang: str = "ru", context_shots: int = 0, asked: str = "") -> list[dict]:
     parts = []
     if transcript:
         parts.append((header + "\n" if header else "") + f"Транскрипт:\n{transcript}")
@@ -98,6 +123,9 @@ def build_question(transcript: str, minutes: int, screenshot_b64: str | None, no
         task = "Ответь на последний вопрос или задачу из транскрипта."
     if note.strip() and (transcript or screenshot_b64):
         task += " Учти уточнение пользователя."
+    if asked.strip():  # «Автоответ»: the program noticed this question in the transcript by itself
+        task = (f"В транскрипте только что прозвучал вопрос: «{asked.strip()}». Ответь именно на него, "
+                "опираясь на транскрипт и материалы.")
     task += f" Отвечай на {LANG_NAMES.get(lang, 'русском')} языке."
     parts.append(task)
     blocks: list[dict] = []

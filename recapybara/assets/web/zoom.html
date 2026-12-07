@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="katex.min.css">
+<link rel="stylesheet" href="graphics.css">
+<script src="katex.min.js"></script>
+<script src="mermaid.min.js"></script>
+<script src="graphics.js"></script>
+<style>
+  :root { --bg: #14171d; --text: #e8eaee; --muted: #8b93a1; --faint: #5d6472; --border: #2a2f39; --accent: #7c8cff; }
+  html, body { margin: 0; height: 100%; background: #090b0f; color: var(--text); overflow: hidden;
+               font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", sans-serif; user-select: none; -webkit-user-select: none; }
+  #backdrop { position: fixed; inset: 0; background: radial-gradient(120% 90% at 50% 0%, #11141b, #07080b 70%); opacity: 0; transition: opacity .18s; }
+  body.open #backdrop { opacity: 1; }
+  #card { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg);
+          background-image: radial-gradient(90% 60% at 0% 0%, rgba(124, 140, 255, .08), transparent 60%);
+          border: 1px solid #323848; border-radius: 0;
+          opacity: 0; transform: scale(.975); transition: opacity .18s, transform .18s; overflow: hidden; }
+  body.open #card { opacity: 1; transform: none; }
+  header { display: flex; align-items: center; gap: 10px; padding: 12px 14px 10px 16px; border-bottom: 1px solid var(--border); }
+  .chip { font-size: 11.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--accent);
+          background: rgba(124, 140, 255, .12); border: 1px solid rgba(124, 140, 255, .28); border-radius: 7px; padding: 2px 8px; }
+  #title { font-size: 16px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  #title .katex { font-size: 1.05em; }
+  #nav { display: flex; align-items: center; gap: 4px; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 6px; white-space: nowrap; flex: none; }
+  #nav[hidden] { display: none; }
+  .spacer { flex: 1; }
+  button { font: inherit; color: var(--text); background: #1d2129; border: 1px solid var(--border); border-radius: 9px;
+           height: 32px; padding: 0 11px; display: inline-flex; align-items: center; gap: 7px; cursor: pointer;
+           transition: background .12s, border-color .12s, color .12s; }
+  button:hover { background: #252a35; border-color: #3a4152; }
+  button:active { background: #2b3140; }
+  button svg { width: 16px; height: 16px; flex: none; }
+  button.icon { width: 32px; padding: 0; justify-content: center; }
+  #close { margin-left: 4px; }
+  #close:hover { background: #3a2026; border-color: #6b2f39; color: #ffb3bd; }
+  #stage { position: relative; flex: 1; min-height: 0; overflow: hidden; cursor: crosshair; }
+  #stage.static { cursor: grab; }
+  #stage.dragging { cursor: grabbing; }
+  #view { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+  #pan { transform-origin: 0 0; position: absolute; left: 0; top: 0; }
+  #pan svg, #pan img { display: block; }
+  #pan img { border-radius: 10px; }
+  #view .g-plot { font-size: 13px; }
+  #view .g-tick { font-size: 12.5px; }
+  #view .g-label { font-size: 14px; }
+  #view .g-mark-label { font-size: 13.5px; }
+  #legend:empty { display: none; }
+  #legend .gfx-legend { margin: 0; padding: 4px 14px 10px; font-size: 13px; }
+  footer { display: flex; gap: 18px; justify-content: center; padding: 8px 14px 11px; color: var(--faint); font-size: 12px;
+           border-top: 1px solid var(--border); }
+  footer b { color: var(--muted); font-weight: 600; }
+  #tip { position: absolute; pointer-events: none; z-index: 5; min-width: 120px; max-width: 360px; padding: 8px 11px 9px;
+         background: rgba(22, 25, 32, .96); border: 1px solid #3a4152; border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, .45);
+         font-size: 13px; opacity: 0; transition: opacity .08s; }
+  #tip.on { opacity: 1; }
+  #tip .h { font-weight: 650; margin-bottom: 4px; color: #fff; }
+  #tip .r { display: flex; align-items: center; gap: 8px; margin-top: 2px; white-space: nowrap; }
+  #tip .r i { width: 10px; height: 10px; border-radius: 3px; background: var(--c); flex: none; }
+  #tip .r span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+  #tip .r b { margin-left: auto; padding-left: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  #tip .sub { color: var(--faint); font-size: 12px; margin-top: 3px; }
+  .hv-cross { stroke: #9aa4ff; stroke-width: 1; stroke-dasharray: 4 4; opacity: .7; }
+  .hv-dot { stroke: var(--bg); stroke-width: 2.5; }
+  .hv-ring { fill: none; stroke-width: 2; opacity: .5; }
+  .hv-badge rect { fill: #2b3150; stroke: #7c8cff; stroke-width: 1; }
+  .hv-badge text { fill: #fff; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .hv-band { fill: rgba(124, 140, 255, .09); }
+  .hv-slice { stroke: #fff; stroke-width: 2; }
+  #toast { position: fixed; left: 50%; bottom: 60px; transform: translate(-50%, 10px); background: #1f2a24; color: #8ff0bf;
+           border: 1px solid #2f5a44; border-radius: 10px; padding: 7px 14px; font-weight: 600; opacity: 0;
+           transition: opacity .15s, transform .15s; pointer-events: none; }
+  #toast.on { opacity: 1; transform: translate(-50%, 0); }
+  .err { color: #ffcc66; padding: 30px; text-align: center; }
+</style>
+</head>
+<body>
+<div id="backdrop"></div>
+<div id="card">
+  <header>
+    <span id="kind" class="chip">График</span>
+    <div id="title"></div>
+    <div id="nav" hidden>
+      <button class="icon" id="prev" title="Предыдущий рисунок (←)"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <span id="count"></span>
+      <button class="icon" id="next" title="Следующий рисунок (→)"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    </div>
+    <div class="spacer"></div>
+    <button id="reset" title="Вписать в окно (двойной клик, 0)"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Вписать</button>
+    <button id="copy" title="Копировать картинку (Ctrl+C)"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="2"/></svg>Копировать</button>
+    <button id="save" title="Сохранить PNG (Ctrl+S)"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Сохранить</button>
+    <button class="icon" id="close" title="Закрыть (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
+  </header>
+  <div id="stage"><div id="view"></div><div id="tip"></div></div>
+  <div id="legend"></div>
+  <footer id="hint"></footer>
+</div>
+<div id="toast"></div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const host = Graphics.host;
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const tex = (src, display) => {
+    try { return katex.renderToString(src, { displayMode: display, throwOnError: true, strict: 'ignore' }); }
+    catch (e) { return esc(src); }
+  };
+  Graphics.config({ theme: 'dark', tex });
+  const KIND = { plot: 'График', mermaid: 'Схема', svg: 'Рисунок', py: 'Python' };
+  const stage = $('stage'), view = $('view'), tip = $('tip');
+  let figs = [], idx = 0, cur = null, renderSeq = 0;
+
+  // ---------------- open / navigate ----------------
+  window.openFigs = function (list, index) {
+    figs = list; idx = Math.max(0, Math.min(list.length - 1, index || 0));
+    document.body.classList.add('open');
+    show();
+  };
+  window.closeView = function () { document.body.classList.remove('open'); cur = null; view.innerHTML = ''; };
+  function close() { host({ op: 'close' }); }
+  function go(d) { if (figs.length > 1) { idx = (idx + d + figs.length) % figs.length; show(); } }
+
+  function show() {
+    const f = figs[idx];
+    hideTip();
+    $('kind').textContent = KIND[f.type] || 'Рисунок';
+    $('nav').hidden = figs.length < 2;
+    $('count').textContent = (idx + 1) + ' / ' + figs.length;
+    $('legend').innerHTML = '';
+    $('title').innerHTML = '';
+    cur = { type: f.type, f };
+    stage.classList.toggle('static', f.type !== 'plot');
+    const seq = ++renderSeq;
+    try {
+      if (f.type === 'plot') {
+        const spec = Graphics.parseSpec(f.src);
+        cur.orig = JSON.stringify(Array.isArray(spec) ? { series: spec } : spec);
+        cur.spec = JSON.parse(cur.orig);
+        drawPlot();
+        const pie = cur.model && cur.model.kind === 'pie';
+        hint(pie ? ['<b>Наведите</b> на сектор — значение и доля'] :
+          cur.model && cur.model.categorical ? ['<b>Наведите</b> на столбец — значения'] :
+          ['<b>Наведите</b> — координаты', '<b>Колесо</b> — масштаб', '<b>Перетащите</b> — сдвиг', '<b>Двойной клик</b> — сброс']);
+      } else if (f.type === 'mermaid') {
+        view.innerHTML = '<div class="err">Строю схему…</div>';
+        Graphics.mermaidRender(f.src).then((r) => { if (seq === renderSeq) { setTitle(r.title); showStatic(r.svg); } })
+          .catch((e) => { if (seq === renderSeq) view.innerHTML = '<div class="err">Схема не построилась: ' + esc(e.message || e) + '</div>'; });
+        hint(['<b>Колесо</b> — масштаб', '<b>Перетащите</b> — сдвиг', '<b>Двойной клик</b> — вписать']);
+      } else if (f.type === 'svg') {
+        const r = Graphics.svgClean(f.src);
+        setTitle(r.title); showStatic(r.svg);
+        hint(['<b>Колесо</b> — масштаб', '<b>Перетащите</b> — сдвиг', '<b>Двойной клик</b> — вписать']);
+      } else if (f.type === 'py') {
+        cur.images = f.images || [];
+        const t = (f.src.match(/^\s*#\s*(?:title|название)\s*:\s*(.+)$/im) || [])[1];
+        setTitle(t || '');
+        if (!cur.images.length) view.innerHTML = '<div class="err">' + esc(f.error || 'Картинки нет: код ещё выполняется или упал.') + '</div>';
+        else showStatic('<img src="data:image/png;base64,' + cur.images[0] + '">');
+        hint(['<b>Колесо</b> — масштаб', '<b>Перетащите</b> — сдвиг', '<b>Двойной клик</b> — вписать']);
+      }
+    } catch (e) {
+      view.innerHTML = '<div class="err">Не получилось открыть: ' + esc(e.message || e) + '</div>';
+    }
+  }
+  function setTitle(t) { $('title').innerHTML = t ? Graphics.richText(t) : ''; }
+  function hint(parts) { $('hint').innerHTML = parts.map((p) => '<span>' + p + '</span>').join('') + '<span><b>Esc</b> — закрыть</span>'; }
+
+  // ---------------- plots: drawn at the window size, hover readouts, zoom by re-drawing ----------------
+  function drawPlot(again) {
+    view.innerHTML = '';  // the stage size is measured without the old picture
+    const W = Math.max(320, stage.clientWidth - 28), H = Math.max(240, stage.clientHeight - 18);
+    const r = Graphics.plotParts(cur.spec, W, { height: H });
+    cur.model = r.model;
+    view.innerHTML = r.body;
+    cur.svg = view.querySelector('svg');
+    cur.hov = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    cur.svg.appendChild(cur.hov);
+    if (cur.legendFor !== idx) { $('legend').innerHTML = r.legend || ''; cur.legendFor = idx; }
+    if (!$('title').innerHTML) setTitle(r.title);
+    // the legend or title took room from the stage: draw once more at the final size
+    if (!again && Math.abs(stage.clientHeight - 18 - H) > 1) drawPlot(true);
+  }
+  const fmtV = (v, span) => Graphics.fmt(v, Graphics.niceStep(Math.abs(span) || 1, 400));
+  function mouse(e) {
+    const b = cur.svg.getBoundingClientRect();
+    return [e.clientX - b.left, e.clientY - b.top];
+  }
+  function svgEl(html) { cur.hov.innerHTML = html; }
+
+  function hoverPlot(e) {
+    const m = cur.model;
+    if (!m || !cur.svg) return;
+    const [px, py] = mouse(e);
+    if (m.kind === 'pie') return hoverPie(px, py, e);
+    const inside = px >= m.L - 4 && px <= m.L + m.pw + 4 && py >= m.T - 4 && py <= m.T + m.ph + 4;
+    if (!inside) { hideTip(); svgEl(''); return; }
+    const X = (v) => m.L + (v - m.x0) / (m.x1 - m.x0) * m.pw, Y = (v) => m.T + m.ph - (v - m.y0) / (m.y1 - m.y0) * m.ph;
+    const xs = m.x1 - m.x0, ys = m.y1 - m.y0;
+    let g = '', rows = [], head = '', sub = '';
+    if (m.categorical) {
+      const k = Math.floor((px - m.L) / m.band);
+      if (k < 0 || k >= m.labels.length) { hideTip(); svgEl(''); return; }
+      g += '<rect class="hv-band" x="' + (m.L + m.band * k) + '" y="' + m.T + '" width="' + m.band + '" height="' + m.ph + '" rx="6"/>';
+      head = esc(m.labels[k]);
+      m.series.forEach((s) => { if (s.cat) rows.push([s.color, s.label, s.cat[k] == null ? '—' : fmtV(s.cat[k], ys)]); });
+      cur.svg.querySelectorAll('.g-bar').forEach((b) => b.style.opacity = +b.dataset.k === k ? '1' : '.45');
+    } else {
+      const xv = m.x0 + (px - m.L) / m.pw * xs;
+      let pinned = null;
+      // a marked point near the cursor wins
+      let best = 15;
+      m.marks.forEach((mk) => {
+        if (mk.x == null || mk.y == null) return;
+        const d = Math.hypot(X(mk.x) - px, Y(mk.y) - py);
+        if (d < best) { best = d; pinned = mk; }
+      });
+      let lineX = px, anyFn = false;
+      if (pinned) {
+        lineX = X(pinned.x);
+        head = esc(Graphics.plainMath(pinned.label || 'Точка'));
+        rows.push(['#ffffff', m.xLabel, fmtV(pinned.x, xs)], ['#ffffff', m.yLabel, fmtV(pinned.y, ys)]);
+        g += '<circle class="hv-ring" cx="' + X(pinned.x) + '" cy="' + Y(pinned.y) + '" r="11" stroke="#fff"/>';
+      } else {
+        m.series.forEach((s) => {
+          if (s.fn) {
+            anyFn = true;
+            let y; try { y = s.fn(xv); } catch (er) { y = NaN; }
+            if (typeof y === 'number' && isFinite(y)) {
+              rows.push([s.color, s.label, fmtV(y, ys)]);
+              if (y >= m.y0 - ys * 0.02 && y <= m.y1 + ys * 0.02) g += dot(X(xv), Y(y), s.color);
+            } else rows.push([s.color, s.label, 'нет']);
+          } else if (s.pts && !(s.kind === 'area' && !s.label)) {  // an unnamed fill under a curve isn't a value
+            let bp = null, bd = Infinity;
+            const byX = s.kind !== 'scatter' && !s.param;
+            s.pts.forEach((p) => {
+              if (!p) return;
+              const d = byX ? Math.abs(X(p[0]) - px) : Math.hypot(X(p[0]) - px, Y(p[1]) - py);
+              if (d < bd) { bd = d; bp = p; }
+            });
+            if (bp && bd <= (byX ? 26 : 34)) {
+              g += dot(X(bp[0]), Y(bp[1]), s.color);
+              rows.push([s.color, s.label || 'точка', '(' + fmtV(bp[0], xs) + '; ' + fmtV(bp[1], ys) + ')']);
+            }
+          }
+        });
+        head = m.xLabel + ' = ' + fmtV(xv, xs) + (m.usePi ? piHint(xv, xs) : '');
+        if (!rows.length) { sub = m.yLabel + ' = ' + fmtV(m.y0 + (m.T + m.ph - py) / m.ph * ys, ys); }
+      }
+      // crosshair and axis badges
+      g = '<line class="hv-cross" x1="' + lineX + '" x2="' + lineX + '" y1="' + m.T + '" y2="' + (m.T + m.ph) + '"/>' +
+        (anyFn || pinned ? '' : '<line class="hv-cross" x1="' + m.L + '" x2="' + (m.L + m.pw) + '" y1="' + py + '" y2="' + py + '"/>') + g;
+      const xb = pinned ? pinned.x : xv;
+      g += badge(lineX, m.T + m.ph + 2, fmtV(xb, xs), 'top');
+      if (pinned) g += badge(m.L - 2, Y(pinned.y), fmtV(pinned.y, ys), 'left');
+      else if (!anyFn) g += badge(m.L - 2, py, fmtV(m.y0 + (m.T + m.ph - py) / m.ph * ys, ys), 'left');
+    }
+    svgEl(g);
+    showTip(e, head, rows, sub);
+  }
+  function piHint(v, span) {
+    const p = Graphics.fmtPi(Math.round(v / (Math.PI / 12)) * (Math.PI / 12));
+    return Math.abs(v - Math.round(v / (Math.PI / 12)) * (Math.PI / 12)) < span / 400 && p.includes('π') ? '  (' + p + ')' : '';
+  }
+  const dot = (x, y, c) => '<circle class="hv-dot" cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="5.5" fill="' + esc(c) + '"/>';
+  function badge(x, y, text, side) {
+    const w = text.length * 7.4 + 14, h = 20;
+    const bx = side === 'top' ? x - w / 2 : x - w, by = side === 'top' ? y : y - h / 2;
+    return '<g class="hv-badge"><rect x="' + bx.toFixed(1) + '" y="' + by.toFixed(1) + '" width="' + w.toFixed(1) + '" height="' + h + '" rx="6"/>' +
+      '<text x="' + (bx + w / 2).toFixed(1) + '" y="' + (by + 14).toFixed(1) + '" text-anchor="middle">' + esc(text) + '</text></g>';
+  }
+  function hoverPie(px, py, e) {
+    const m = cur.model, d = Math.hypot(px - m.cx, py - m.cy);
+    cur.svg.querySelectorAll('.g-slice').forEach((s) => { s.style.opacity = ''; s.style.transform = ''; });
+    if (d > m.r + 6 || d < m.ri - 2) { hideTip(); return; }
+    let a = Math.atan2(py - m.cy, px - m.cx);
+    if (a < -Math.PI / 2) a += Math.PI * 2;
+    const s = m.slices.find((q) => a >= q.a0 && a < q.a1);
+    if (!s) { hideTip(); return; }
+    const mid = (s.a0 + s.a1) / 2;
+    cur.svg.querySelectorAll('.g-slice').forEach((el) => {
+      if (+el.dataset.i === s.i) el.style.transform = 'translate(' + (Math.cos(mid) * 8).toFixed(1) + 'px,' + (Math.sin(mid) * 8).toFixed(1) + 'px)';
+      else el.style.opacity = '.55';
+    });
+    showTip(e, esc(s.label), [[s.color, 'значение', Graphics.fmt(s.value, Graphics.niceStep(m.total, 200))], [s.color, 'доля', s.pct.toFixed(1).replace('.0', '') + '%']], '');
+  }
+  function showTip(e, head, rows, sub) {
+    tip.innerHTML = (head ? '<div class="h">' + head + '</div>' : '') +
+      rows.map((r) => '<div class="r"><i style="--c:' + esc(r[0]) + '"></i><span>' + Graphics.richText(r[1] || '') + '</span><b>' + esc(r[2]) + '</b></div>').join('') +
+      (sub ? '<div class="sub">' + esc(sub) + '</div>' : '');
+    tip.classList.add('on');
+    const b = stage.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight;
+    let x = e.clientX - b.left + 18, y = e.clientY - b.top + 16;
+    if (x + tw > b.width - 8) x = e.clientX - b.left - tw - 18;
+    if (y + th > b.height - 8) y = e.clientY - b.top - th - 16;
+    tip.style.left = Math.max(6, x) + 'px'; tip.style.top = Math.max(6, y) + 'px';
+  }
+  function hideTip() {
+    tip.classList.remove('on');
+    if (cur && cur.hov) cur.hov.innerHTML = '';
+    if (cur && cur.svg) cur.svg.querySelectorAll('.g-bar, .g-slice').forEach((el) => { el.style.opacity = ''; el.style.transform = ''; });
+  }
+
+  function rangeOf(axis) {
+    const m = cur.model;
+    return axis === 'x' ? [m.x0, m.x1] : [m.y0, m.y1];
+  }
+  function setRange(xr, yr) {
+    const sx = cur.spec.x && typeof cur.spec.x === 'object' && !Array.isArray(cur.spec.x) ? cur.spec.x : {};
+    const sy = cur.spec.y && typeof cur.spec.y === 'object' && !Array.isArray(cur.spec.y) ? cur.spec.y : {};
+    cur.spec.x = Object.assign({}, sx, { min: xr[0], max: xr[1] });
+    cur.spec.y = Object.assign({}, sy, { min: yr[0], max: yr[1] });
+    delete cur.spec.equal; delete cur.spec.square;
+    drawPlot();
+  }
+  const zoomable = () => cur && cur.type === 'plot' && cur.model && cur.model.kind === 'xy' && !cur.model.categorical;
+
+  // ---------------- static pictures: fit, wheel zoom at the cursor, drag to pan ----------------
+  function showStatic(html) {
+    view.innerHTML = '<div id="pan">' + html + '</div>';
+    const pan = $('pan'), el = pan.firstElementChild;
+    const fit = () => {
+      let w, h;
+      if (el.tagName.toLowerCase() === 'img') { w = el.naturalWidth; h = el.naturalHeight; }
+      else {
+        const vb = (el.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number);
+        if (vb.length === 4 && vb[2] > 0) { w = vb[2]; h = vb[3]; } else { const b = el.getBBox ? el.getBBox() : { width: 600, height: 400 }; w = b.width || 600; h = b.height || 400; }
+        el.removeAttribute('style'); el.setAttribute('width', w); el.setAttribute('height', h);
+      }
+      cur.nat = [w, h];
+      fitStatic();
+    };
+    if (el.tagName.toLowerCase() === 'img' && !el.complete) el.onload = fit; else fit();
+  }
+  function fitStatic() {
+    const [w, h] = cur.nat, sw = stage.clientWidth - 40, sh = stage.clientHeight - 30;
+    const s = Math.min(sw / w, sh / h, cur.type === 'py' ? 2 : 3.2);
+    cur.s = s; cur.tx = (stage.clientWidth - w * s) / 2; cur.ty = (stage.clientHeight - h * s) / 2;
+    applyPan();
+  }
+  function applyPan() {
+    const pan = $('pan');
+    if (!pan) return;
+    const el = pan.firstElementChild, [w, h] = cur.nat;
+    // vector pictures are re-laid out at the new size (crisp), images are scaled
+    if (el.tagName.toLowerCase() === 'svg') { el.setAttribute('width', w * cur.s); el.setAttribute('height', h * cur.s); pan.style.transform = 'translate(' + cur.tx + 'px,' + cur.ty + 'px)'; }
+    else { el.style.width = w * cur.s + 'px'; el.style.height = h * cur.s + 'px'; pan.style.transform = 'translate(' + cur.tx + 'px,' + cur.ty + 'px)'; }
+  }
+
+  // ---------------- input ----------------
+  let drag = null, raf = 0;
+  stage.addEventListener('mousemove', (e) => {
+    if (drag) {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (!drag) return;
+        if (drag.kind === 'plot') {
+          const m = cur.model, dx = (e.clientX - drag.x) / m.pw * (drag.xr[1] - drag.xr[0]), dy = (e.clientY - drag.y) / m.ph * (drag.yr[1] - drag.yr[0]);
+          setRange([drag.xr[0] - dx, drag.xr[1] - dx], [drag.yr[0] + dy, drag.yr[1] + dy]);
+        } else { cur.tx = drag.tx + e.clientX - drag.x; cur.ty = drag.ty + e.clientY - drag.y; applyPan(); }
+      });
+      return;
+    }
+    if (cur && cur.type === 'plot') hoverPlot(e);
+  });
+  stage.addEventListener('mouseleave', hideTip);
+  stage.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || !cur) return;
+    if (zoomable()) drag = { kind: 'plot', x: e.clientX, y: e.clientY, xr: rangeOf('x'), yr: rangeOf('y') };
+    else if (cur.type !== 'plot' && cur.nat) drag = { kind: 'static', x: e.clientX, y: e.clientY, tx: cur.tx, ty: cur.ty };
+    if (drag) { stage.classList.add('dragging'); hideTip(); e.preventDefault(); }
+  });
+  window.addEventListener('mouseup', () => { drag = null; stage.classList.remove('dragging'); });
+  stage.addEventListener('wheel', (e) => {
+    if (!cur) return;
+    e.preventDefault();
+    const f = Math.pow(1.0018, e.deltaY);
+    if (zoomable()) {
+      const m = cur.model, [px, py] = mouse(e);
+      const xv = m.x0 + (px - m.L) / m.pw * (m.x1 - m.x0), yv = m.y0 + (m.T + m.ph - py) / m.ph * (m.y1 - m.y0);
+      const nx = [xv - (xv - m.x0) * f, xv + (m.x1 - xv) * f], ny = [yv - (yv - m.y0) * f, yv + (m.y1 - yv) * f];
+      if (nx[1] - nx[0] < 1e-9 || nx[1] - nx[0] > 1e9) return;
+      setRange(nx, ny);
+      hoverPlot(e);
+    } else if (cur.nat) {
+      const b = stage.getBoundingClientRect(), mx = e.clientX - b.left, my = e.clientY - b.top;
+      const ns = Math.max(0.1, Math.min(12, cur.s / f)), k = ns / cur.s;
+      cur.tx = mx - (mx - cur.tx) * k; cur.ty = my - (my - cur.ty) * k; cur.s = ns;
+      applyPan();
+    }
+  }, { passive: false });
+  function reset() {
+    if (!cur) return;
+    if (cur.type === 'plot') { cur.spec = JSON.parse(cur.orig); drawPlot(); hideTip(); }
+    else if (cur.nat) fitStatic();
+  }
+  stage.addEventListener('dblclick', reset);
+  $('reset').onclick = reset;
+  $('prev').onclick = () => go(-1);
+  $('next').onclick = () => go(1);
+  $('close').onclick = close;
+  $('backdrop').onclick = close;
+  $('copy').onclick = () => capture('copy');
+  $('save').onclick = () => capture('save');
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') close();
+    else if (e.key === 'ArrowLeft') go(-1);
+    else if (e.key === 'ArrowRight') go(1);
+    else if (e.key === '0' || e.key === ' ') reset();
+    else if (e.ctrlKey && (e.key === 'c' || e.key === 'с')) capture('copy');
+    else if (e.ctrlKey && (e.key === 's' || e.key === 'ы')) { e.preventDefault(); capture('save'); }
+  });
+  window.addEventListener('resize', () => {
+    if (!cur) return;
+    if (cur.type === 'plot') drawPlot(); else if (cur.nat) fitStatic();
+  });
+
+  // picture for copy/save: the program grabs this rectangle once the hover marks are gone
+  function capture(op) {
+    if (!cur) return;
+    hideTip();
+    const name = ($('title').textContent || KIND[cur.type] || 'Рисунок').trim();
+    if (cur.type === 'py' && cur.images && cur.images.length) { host({ op, png: cur.images[0], name }); return; }
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const s = stage.getBoundingClientRect(), l = $('legend').getBoundingClientRect();
+      const bottom = $('legend').innerHTML ? l.bottom : s.bottom;
+      host({ op, rect: [Math.round(s.left), Math.round(s.top), Math.round(s.width), Math.round(bottom - s.top)], name });
+    }));
+  }
+  window.toast = function (text) {
+    const t = $('toast'); t.textContent = text; t.classList.add('on');
+    clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('on'), 1600);
+  };
+</script>
+</body>
+</html>

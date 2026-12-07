@@ -14,6 +14,7 @@ from recapybara.core import usage as usage_mod
 from recapybara.core.settings import (ANSWER_LANGUAGES, CLAUDE_MODELS, DOCK_POSITIONS, EFFORTS, GROQ_CHUNKS,
                                       GEMINI_TIER_INFO, GEMINI_TIERS, GROQ_MODELS, LANGUAGES, LLM_PROVIDERS,
                                       STT_MODES, WHISPER_MODELS, WINDOW_MODES, Settings)
+from recapybara.core.questions import AUTO_SOURCES
 from recapybara.ui import theme
 from recapybara.ui.controls import Card, HintLabel, Segmented, StatusDot, SwitchRow, tool_button
 from recapybara.ui.devices import DevicePanel
@@ -221,6 +222,7 @@ class SettingsPage(QScrollArea):
         self._update_tier_hint()
         gb.addLayout(fg)
         claude.body.addWidget(self.gemini_box)
+        # for every assistant: charts, diagrams, drawings and Python plots drawn right in the answer
         self.provider.changed.connect(self._update_provider)
 
         f = _form()
@@ -238,9 +240,43 @@ class SettingsPage(QScrollArea):
         self.context.setFixedHeight(76)
         f.addRow(_label("Скорость"), self.effort)
         f.addRow("", self.effort_hint)
-        f.addRow(_label("Язык ответа"), self.answer_lang)
-        f.addRow(_label("Инструкция"), self.context)
         claude.body.addLayout(f)
+
+        # answers: what the assistant answers, how and when
+        answers = Card("Ответы", icon_name="send")
+        fa = _form()
+        fa.addRow(_label("Язык ответа"), self.answer_lang)
+        fa.addRow(_label("Инструкция"), self.context)
+        answers.body.addLayout(fa)
+        self.auto_answer = SwitchRow("Автоответ на вопросы", s.auto_answer,
+                                     "Когда в транскрипте звучит вопрос, ассистент отвечает сам, без нажатия кнопки: "
+                                     "ждёт паузы, чтобы дослушать вопрос до конца.")
+        answers.body.addWidget(self.auto_answer)
+        self.auto_box = QWidget()
+        self.auto_box.setObjectName("autoBox")
+        self.auto_box.setStyleSheet(f"QWidget#autoBox {{ border-left: 2px solid {theme.ACCENT_SOFT}; }}")
+        fb2 = _form()
+        fb2.setContentsMargins(12, 2, 0, 2)
+        self.auto_source = Segmented(AUTO_SOURCES)
+        self.auto_source.set_value(s.auto_answer_source)
+        self.auto_hint = HintLabel()
+        self.auto_source.changed.connect(self._update_auto_hint)
+        fb2.addRow(_label("Чьи вопросы"), self.auto_source)
+        fb2.addRow("", self.auto_hint)
+        self.auto_box.setLayout(fb2)
+        answers.body.addWidget(self.auto_box)
+        self.auto_answer.toggled.connect(self.auto_box.setVisible)
+        self.auto_box.setVisible(s.auto_answer)
+        self._update_auto_hint()
+        self.answer_graphics = SwitchRow("Рисунки в ответах", s.answer_graphics,
+                                         "Ассистент рисует графики функций, диаграммы, схемы и чертежи прямо в окне "
+                                         "ответа, когда это помогает понять. Клик по рисунку открывает его крупно.")
+        answers.body.addWidget(self.answer_graphics)
+        self.justify = SwitchRow("Выравнивать текст по ширине", s.answer_justify,
+                                 "Строки ответа растянуты от края до края, как в книге. Выключите, чтобы строки "
+                                 "заканчивались неровно справа, как раньше. Действует и в экспорте PDF.")
+        self.justify.toggled.connect(lambda v: self.window_pref.emit("answer_justify", v))
+        answers.body.addWidget(self.justify)
 
         # recognition
         rec = Card("Распознавание речи", icon_name="list")
@@ -343,7 +379,7 @@ class SettingsPage(QScrollArea):
         self._update_provider()
 
         # window
-        win = Card("Окно и поведение", icon_name="monitor")
+        win = Card("Окно", icon_name="monitor")
         fw = _form()
         self.win_mode = Segmented(WINDOW_MODES)
         self.win_mode.set_value(s.window_mode)
@@ -390,10 +426,15 @@ class SettingsPage(QScrollArea):
         op.addWidget(_label("Непрозрачность"))
         op.addWidget(self.opacity, 1)
         op.addWidget(self.opacity_value)
-        for w in (self.on_top, self.hide_cap, self.hide_taskbar, self.plain_cursor, self.show_answer, self.to_tray,
-                  self.save_tr):
+        for w in (self.on_top, self.hide_taskbar):
             win.body.addWidget(w)
         win.body.addLayout(op)
+        answers.body.addWidget(self.show_answer)
+
+        # privacy and the rest of the behaviour
+        priv = Card("Приватность и работа в фоне", icon_name="eye_off")
+        for w in (self.hide_cap, self.plain_cursor, self.to_tray, self.save_tr):
+            priv.body.addWidget(w)
 
         # hotkeys
         keys = Card("Горячие клавиши", "Работают во всех программах, даже когда окно свёрнуто.", icon_name="sliders")
@@ -411,7 +452,8 @@ class SettingsPage(QScrollArea):
         lay = QVBoxLayout(content)
         lay.setContentsMargins(16, 6, 16, 16)
         lay.setSpacing(12)
-        for w in (audio, mats, claude, rec, win, keys):
+        # from what matters most to what is set once and forgotten
+        for w in (audio, claude, answers, mats, rec, win, priv, keys):
             lay.addWidget(w)
         lay.addStretch(1)
         self.setWidget(content)
@@ -420,6 +462,13 @@ class SettingsPage(QScrollArea):
     def _on_opacity(self, v: int) -> None:
         self.opacity_value.setText(f"{v}%")
         self.opacity_preview.emit(v / 100)
+
+    def _update_auto_hint(self) -> None:
+        self.auto_hint.setText({
+            "them": "Только вопросы из звука компьютера: преподаватель или собеседник в созвоне.",
+            "all": "Вопросы из звука компьютера и с микрофона.",
+            "me": "Только ваши вопросы с микрофона, например когда преподаватель рядом и слышен через него.",
+        }[self.auto_source.value() or "them"])
 
     def _update_mode_hint(self) -> None:
         docked = self.win_mode.value() == "docked"
@@ -780,6 +829,10 @@ class SettingsPage(QScrollArea):
         s.groq_chunk = self.groq_chunk.value() or s.groq_chunk
         s.languages = self.langs.values() or s.languages
         s.math_speech = self.math_speech.isChecked()
+        s.answer_graphics = self.answer_graphics.isChecked()
+        s.auto_answer = self.auto_answer.isChecked()
+        s.answer_justify = self.justify.isChecked()
+        s.auto_answer_source = self.auto_source.value() or "them"
         s.math_formulas = self.math_formulas.isChecked()
         s.stt_terms = self.terms.text().strip()
         s.always_on_top = self.on_top.isChecked()
@@ -832,6 +885,11 @@ class SettingsPage(QScrollArea):
         self._update_stt_mode()
         self.langs.set_values(s.languages)
         self.math_speech.setChecked(s.math_speech)
+        self.answer_graphics.setChecked(s.answer_graphics)
+        self.auto_answer.setChecked(s.auto_answer)
+        self.justify.setChecked(s.answer_justify)
+        self.auto_source.set_value(s.auto_answer_source)
+        self.auto_box.setVisible(s.auto_answer)
         self.math_formulas.setChecked(s.math_formulas)
         self.terms.setText(s.stt_terms)
         self.on_top.setChecked(s.always_on_top)

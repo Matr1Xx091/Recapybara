@@ -5,7 +5,7 @@ from pathlib import Path
 
 from recapybara.core.paths import app_root
 
-APP_NAME = "Recapybara 2.0"
+APP_NAME = "Recapybara 2.1"
 MAX_RECENT_FOLDERS = 6
 
 DEFAULT_HOTKEYS = {
@@ -138,6 +138,10 @@ class Settings:
     answer_language: str = ""
     claude_model: str = "sonnet"
     claude_effort: str = "low"
+    answer_graphics: bool = True  # the assistant may draw charts, diagrams and pictures in answers
+    answer_justify: bool = True  # answer text stretched to the full width (False: lines end ragged on the right)
+    auto_answer: bool = False  # answer by itself when a question is heard in the transcript
+    auto_answer_source: str = "them"  # them (sound of the computer) | all | me (microphone)
     llm_provider: str = "claude"  # claude (Claude Code subscription) | gemini (Google AI Studio key)
     gemini_api_key: str = ""  # the active key (kept in sync with gemini_keys[gemini_key_active])
     gemini_keys: list = field(default_factory=list)  # [[name, key]]: several AI Studio keys, each its own limits
@@ -280,6 +284,8 @@ class Settings:
             s.claude_model = "sonnet"
         if s.claude_effort not in EFFORTS:
             s.claude_effort = "low"
+        if s.auto_answer_source not in ("them", "all", "me"):
+            s.auto_answer_source = "them"
         if s.answer_language not in ANSWER_LANGUAGES:
             s.answer_language = ""
         s.opacity = min(1.0, max(0.4, s.opacity))

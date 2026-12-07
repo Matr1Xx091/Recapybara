@@ -1,10 +1,14 @@
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-theme="light">
 <head>
 <meta charset="utf-8">
 <link rel="stylesheet" href="katex.min.css">
 <script src="katex.min.js"></script>
 <script src="marked.min.js"></script>
+<script src="mermaid.min.js"></script>
+<script src="graphics.js"></script>
+<script src="typo.js"></script>
+<link rel="stylesheet" href="graphics.css">
 <style>
   @page { size: A4; margin: 16mm 15mm 18mm; }
   :root { --text: #1b1e27; --muted: #5b6372; --faint: #8a91a0; --border: #dfe2ea; --accent: #4f5fd6;
@@ -29,6 +33,7 @@
   .question b { color: var(--text); font-weight: 600; }
   .answer > :first-child { margin-top: 0; }
   p { margin: 0 0 .6em; orphans: 3; widows: 3; }
+  body.justify .answer p, body.justify .answer li { text-align: justify; text-justify: inter-word; hyphens: auto; }
   h1, h2, h3, h4 { margin: .9em 0 .35em; line-height: 1.3; font-weight: 650; break-after: avoid; }
   .answer h1 { font-size: 13.5pt; } .answer h2 { font-size: 12.5pt; } .answer h3, .answer h4 { font-size: 11.5pt; }
   ul, ol { margin: .2em 0 .65em; padding-left: 1.4em; }
@@ -47,6 +52,7 @@
   th, td { border: 1px solid var(--border); padding: 4px 9px; text-align: left; vertical-align: top; }
   th { background: var(--soft); font-weight: 600; }
   .katex { font-size: 1.08em; }
+  .katex { white-space: nowrap; }  /* an inline formula is never split between lines */
   .katex-display { margin: .6em 0; break-inside: avoid; }
   .rawmath { font-family: "Cambria Math", Cambria, serif; font-style: italic; color: var(--code); }
   .error { color: #b3261e; background: #fdf0ef; border: 1px solid #f3c7c3; border-radius: 8px; padding: 8px 11px; }
@@ -65,20 +71,36 @@
   function toHtml(md) {
     const store = [];
     const put = (v) => { store.push(v); return '⁣M' + (store.length - 1) + 'M⁣'; };
+    const gfx = Graphics.extract(md);
+    md = gfx.md;
     const code = [];
     md = md.replace(/```[\s\S]*?(```|$)|`[^`\n]+`/g, (m) => { code.push(m); return '⁣C' + (code.length - 1) + 'C⁣'; });
     md = md.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (m, a, b) => put(tex(a ?? b, true)));
     md = md.replace(/\\\(([\s\S]+?)\\\)|\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (m, a, b) => put(tex(a ?? b, false)));
     md = md.replace(/⁣C(\d+)C⁣/g, (m, i) => code[+i]);
-    return marked.parse(md).replace(/⁣M(\d+)M⁣/g, (m, i) => store[+i]);
+    return Graphics.inject(marked.parse(md).replace(/⁣M(\d+)M⁣/g, (m, i) => store[+i]), gfx.items, false);
   }
   function inline(text) {  // questions may contain $...$ too
     return esc(text).replace(/\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (m, a) => tex(a.replace(/&lt;/g, '<')
       .replace(/&gt;/g, '>').replace(/&amp;/g, '&'), false));
   }
   // data: {title, subtitle, icon, footer, pageBreaks, entries: [{n, kind, time, seconds, note, md, error}]}
+  Graphics.config({ theme: 'light', tex, width: () => 680 });
   window.renderDoc = function (data) {
     window.__ready = false;
+    document.body.classList.toggle('justify', data.justify !== false);
+    const draw = () => { const d = document.getElementById('doc'); d.innerHTML = buildDoc(data); typography(d); };
+    draw();
+    // diagrams are laid out asynchronously: draw again once they are ready, then wait for fonts and images
+    Graphics.settle().then(() => {
+      draw();
+      const imgs = Array.from(document.images).map((im) => im.complete ? Promise.resolve() :
+        new Promise((r) => { im.onload = im.onerror = r; }));
+      Promise.all([document.fonts.ready, ...imgs]).then(() => setTimeout(() => { window.__ready = true; }, 150));
+    });
+    return true;
+  };
+  function buildDoc(data) {
     let html = '<header class="doc">' + (data.icon ? '<img src="' + esc(data.icon) + '">' : '') +
       '<div><h1>' + inline(data.title) + '</h1><div class="sub">' + esc(data.subtitle) + '</div></div></header>';
     data.entries.forEach((e, i) => {
@@ -90,13 +112,9 @@
         (e.error ? '<div class="error">' + esc(e.error) + '</div>' : '') + '</section>';
     });
     html += '<footer class="doc">' + esc(data.footer || '') + '</footer>';
-    document.getElementById('doc').innerHTML = html;
     document.title = data.title.replace(/\$/g, '');
-    const imgs = Array.from(document.images).map((im) => im.complete ? Promise.resolve() :
-      new Promise((r) => { im.onload = im.onerror = r; }));
-    Promise.all([document.fonts.ready, ...imgs]).then(() => setTimeout(() => { window.__ready = true; }, 150));
-    return true;
-  };
+    return html;
+  }
   window.__loaded = true;
 </script>
 </body>

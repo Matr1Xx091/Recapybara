@@ -85,7 +85,9 @@ class PdfExporter(QObject):
         self.progress.emit(self.total - len(self.jobs) + 1, self.total)
         _path, data = self.jobs[0]
         self._polls = 0
-        self.page.runJavaScript(f"window.renderDoc({json.dumps(data, ensure_ascii=False)})", 0,
+        from recapybara.core import pyplot
+        py = json.dumps(pyplot.runner().preload(), ensure_ascii=False)  # pictures from Python code, already drawn
+        self.page.runJavaScript(f"window.__py = {py}; window.renderDoc({json.dumps(data, ensure_ascii=False)})", 0,
                                 lambda _r: QTimer.singleShot(100, self._wait_ready))
 
     def _wait_ready(self) -> None:
@@ -123,20 +125,20 @@ class PdfExporter(QObject):
             self.page = None
 
 
-def document(entries: list[tuple[int, dict]], session_started: str, page_breaks: bool) -> dict:
+def document(entries: list[tuple[int, dict]], session_started: str, page_breaks: bool, justify: bool = True) -> dict:
     when = datetime.now().strftime("%d.%m.%Y %H:%M")
     if len(entries) == 1:
         e = entries[0][1]
         title = e.get("note") or KIND_NAMES.get(e["title"], "Ответ")
         title = title if len(title) <= 90 else title[:88].rstrip() + "…"
         model = f" · {e['model']}" if e.get("model") else ""
-        subtitle = f"Recapybara 2.0 · ответ от {e['time']}{model} · сессия от {session_started}"
+        subtitle = f"Recapybara 2.1 · ответ от {e['time']}{model} · сессия от {session_started}"
     else:
         n = len(entries)
         word = "ответ" if n % 10 == 1 and n % 100 != 11 else "ответа" if 2 <= n % 10 <= 4 and not \
             12 <= n % 100 <= 14 else "ответов"
         title = "Ответы за сессию"
-        subtitle = f"Recapybara 2.0 · сессия от {session_started} · {n} {word}"
-    return {"title": title, "subtitle": subtitle, "icon": "../icon.png", "pageBreaks": page_breaks,
-            "footer": f"Экспортировано из Recapybara 2.0 {when}",
+        subtitle = f"Recapybara 2.1 · сессия от {session_started} · {n} {word}"
+    return {"title": title, "subtitle": subtitle, "icon": "../icon.png", "pageBreaks": page_breaks, "justify": justify,
+            "footer": f"Экспортировано из Recapybara 2.1 {when}",
             "entries": [entry_data(n, e) for n, e in entries]}

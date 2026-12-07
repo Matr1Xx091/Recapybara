@@ -4,7 +4,7 @@ from pathlib import Path
 
 from recapybara.core.paths import FROZEN, app_root, resource
 
-APP_NAME = "Recapybara 2.0"
+APP_NAME = "Recapybara 2.1"
 
 
 def setup_cuda_dll_paths() -> None:
@@ -115,6 +115,9 @@ def create_app():
 
 
 def main() -> int:
+    if "--pyplot" in sys.argv:  # a drawing job from the answer panel (core/pyplot.py), no window
+        from recapybara.core.pyplot import child_main
+        return child_main(sys.argv)
     setup_environment()
     if "--selftest" in sys.argv:
         return selftest()

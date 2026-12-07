@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QMenu, QProgre
 
 from recapybara.claude import cli as claude_cli
 from recapybara.core import materials
+from recapybara.core import questions
 from recapybara.core import screenshot
 from recapybara.audio.capture import LOOPBACK, MIC
 from recapybara.claude.gemini import GeminiSession, key_id, pick_lite
@@ -36,7 +37,7 @@ from recapybara.ui.notify import LogoBell, NotifyPopup, Toast
 from recapybara.ui.session_page import SessionPage
 from recapybara.ui.settings_page import SettingsPage
 
-APP_TITLE = "Recapybara 2.0"
+APP_TITLE = "Recapybara 2.1"
 MODE_TITLES = {"speech": "По речи", "screen": "По экрану", "both": "Речь + экран", "note": "Вопрос"}
 CLAUDE_STATES = {  # {ai} = Claude | Gemini
     OFF: ("{ai} выключен", theme.FAINT), STARTING: ("{ai} запускается", theme.WARN),
@@ -168,6 +169,13 @@ class MainWindow(QWidget):
         self._materials_gen = 0
         self._materials: list[materials.Material] = []
         self._pending_question: list[dict] | None = None
+        # «Автоответ»: a question heard in the transcript is answered once the speaker pauses
+        self._auto_q = ""
+        self._auto_since = 0.0
+        self._auto_last = 0.0
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setSingleShot(True)
+        self._auto_timer.timeout.connect(self._auto_fire)
         self._claude_started = False
         self._quitting = False
         self._styled = False
@@ -354,6 +362,7 @@ class MainWindow(QWidget):
         sw.addLayout(footer)
 
         self.page = SessionPage(self.settings.minutes)
+        self.page.answer.call("document.body.classList.toggle", "justify", self.settings.answer_justify)
         self.page.ask.connect(self.ask)
         self.page.send_note.connect(lambda: self.ask("note"))
         self.page.stop.connect(self.stop_answer)
@@ -907,13 +916,15 @@ class MainWindow(QWidget):
         winstyle.set_taskbar_hidden(self, self.settings.hide_taskbar)
 
     def _on_window_pref(self, name: str, value: bool) -> None:
-        """«Без значка на панели задач» and «Обычный указатель» apply the moment they are switched."""
+        """«Без значка на панели задач», «Обычный указатель» and «По ширине» apply the moment they are switched."""
         if getattr(self.settings, name) == value:
             return
         setattr(self.settings, name, value)
         self.settings.save()
         if name == "hide_taskbar":
             winstyle.set_taskbar_hidden(self, value)
+        elif name == "answer_justify":
+            self.page.answer.call("document.body.classList.toggle", "justify", value)
         else:
             self._apply_cursor()
 
@@ -1051,6 +1062,36 @@ class MainWindow(QWidget):
     def _on_final(self, uid: int, src: str, ts: str, text: str) -> None:
         self.page.transcript.add_final(uid, ts, src, text)
         self.page.transcript_info.setText(plural(len(self.session._live()), "фраза", "фразы", "фраз"))
+        self._auto_check(src, text)
+
+    def _auto_check(self, src: str, text: str) -> None:
+        s = self.settings
+        if not s.auto_answer or (s.auto_answer_source == "them" and src != LOOPBACK)                 or (s.auto_answer_source == "me" and src != MIC):
+            return
+        if self._auto_q:  # the speaker goes on: the question may continue, wait for a pause
+            if len(self._auto_q) < 600:
+                self._auto_q += " " + text.strip()
+            self._auto_timer.start(2200)
+        elif questions.is_question(text):
+            self._auto_q, self._auto_since = text.strip(), time.monotonic()
+            self._auto_timer.start(2200)
+
+    def _auto_fire(self) -> None:
+        q = self._auto_q
+        if not q or not self.session or not self.settings.auto_answer:
+            self._auto_q = ""
+            return
+        if self._active_entry:  # an answer is still coming: try again a bit later, give up after half a minute
+            if time.monotonic() - self._auto_since < 30:
+                self._auto_timer.start(3000)
+            else:
+                self._auto_q = ""
+            return
+        self._auto_q = ""
+        if time.monotonic() - self._auto_last < 12:  # not a burst of answers to every phrase
+            return
+        self._auto_last = time.monotonic()
+        self.ask("speech", asked=q)
 
     def _on_merged(self, uid: int, _into: int) -> None:
         self.page.transcript.remove_line(uid)
@@ -1066,6 +1107,7 @@ class MainWindow(QWidget):
         if not self.session:
             return
         self.stop_answer()
+        self._auto_q = ""
         self.session.clear()
         self.page.transcript.clear_all()
         self.page.transcript_info.setText("")
@@ -1109,7 +1151,8 @@ class MainWindow(QWidget):
                                      "warn", 12000)
         self._materials = ok
         s = self.settings
-        system = claude_cli.build_system_prompt(s.context, s.answer_language)
+        system = claude_cli.build_system_prompt(s.context, s.answer_language,
+                                                graphics=s.answer_graphics)
         warmup = materials.build_warmup_content(ok) if ok else []
         model = s.gemini_model if s.llm_provider == "gemini" else s.claude_model
         self.claude.configure(model, s.claude_effort, system, warmup, materials.total_tokens(ok),
@@ -1467,10 +1510,10 @@ class MainWindow(QWidget):
     def _on_context(self, tokens: int) -> None:
         self.claude_chip.setToolTip(f"Контекст диалога: ≈{tokens // 1000} тыс. токенов")
 
-    def ask(self, mode: str) -> None:
+    def ask(self, mode: str, asked: str = "") -> None:
         if not self.session:
             return
-        note = self.page.note.text().strip()
+        note = "" if asked else self.page.note.text().strip()  # an auto answer leaves the field alone
         minutes = self.page.minutes.value()
         with_text = mode in ("speech", "both", "note")
         with_screen = mode in ("screen", "both")
@@ -1487,13 +1530,14 @@ class MainWindow(QWidget):
         self._last_ask = (mode, note)
         self._request_id += 1
         rid = self._request_id
-        entry = {"title": MODE_TITLES[mode], "time": datetime.now().strftime("%H:%M"), "md": "", "error": "",
+        entry = {"title": "Автоответ" if asked else MODE_TITLES[mode], "time": datetime.now().strftime("%H:%M"), "md": "", "error": "",
                  "status": "thinking", "seconds": 0.0, "note": note}
         self.history.append(entry)
         self._active_entry = entry
         self.view_index = len(self.history) - 1
         self._ask_started = time.monotonic()
-        self.page.note.clear()
+        if not asked:
+            self.page.note.clear()
         self.page.set_model("")
         self.page.set_history(self.view_index, len(self.history))
         self.page.set_busy(True)
@@ -1501,7 +1545,7 @@ class MainWindow(QWidget):
         self._update_thinking()
         self._show_window_for_answer()
         self.page.answer.thinking("Делаю скриншот…" if with_screen else f"{self._ai()} думает…")
-        q = {"transcript": transcript, "header": header, "minutes": minutes, "note": note,
+        q = {"transcript": transcript, "header": header, "minutes": minutes, "note": note, "asked": asked,
              "lang": claude_cli.answer_language(self.settings.answer_language, note, transcript)}
         if with_screen:
             threading.Thread(target=self._grab, args=(rid,), daemon=True).start()
@@ -1529,7 +1573,7 @@ class MainWindow(QWidget):
 
     def _send(self, q: dict, b64: str | None) -> None:
         content = claude_cli.build_question(q["transcript"], q["minutes"], b64, q["note"], q["header"], q["lang"],
-                                            context_shots=len(self.shots))
+                                            context_shots=len(self.shots), asked=q.get("asked", ""))
         if self.claude.state != WARMING:
             self.page.answer.thinking(f"{self._ai()} думает…")
         if not self._claude_started:
@@ -1731,14 +1775,14 @@ class MainWindow(QWidget):
         chosen = ready if c["all"] else [ready[pos]]
         session = f"{started:%d.%m.%Y %H:%M}"
         if c["many"]:
-            jobs = [(self._unique(folder / exporter.entry_file_name(n, e)), exporter.document([(n, e)], session, False))
+            jobs = [(self._unique(folder / exporter.entry_file_name(n, e)), exporter.document([(n, e)], session, False, self.settings.answer_justify))
                     for n, e in chosen]
         elif len(chosen) == 1:
             n, e = chosen[0]
-            jobs = [(self._unique(folder / exporter.entry_file_name(n, e)), exporter.document(chosen, session, False))]
+            jobs = [(self._unique(folder / exporter.entry_file_name(n, e)), exporter.document(chosen, session, False, self.settings.answer_justify))]
         else:
             fname = f"Все ответы · {len(chosen)} шт · {datetime.now():%H-%M}.pdf"
-            jobs = [(self._unique(folder / fname), exporter.document(chosen, session, c["page_breaks"]))]
+            jobs = [(self._unique(folder / fname), exporter.document(chosen, session, c["page_breaks"], self.settings.answer_justify))]
         self._exporter = exporter.PdfExporter(self)
         self._exporter.progress.connect(lambda i, t: self.banner.show_message(
             f"Сохраняю PDF {i} из {t}…" if t > 1 else "Сохраняю PDF…", "info", 0, log=False))
