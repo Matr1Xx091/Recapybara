@@ -35,6 +35,7 @@ class Session(QObject):
         self.muted: dict[str, bool] = {LOOPBACK: False, MIC: False}  # per source: its sound is not transcribed
         self.captures: dict[str, AudioCapture] = {}
         self.utterances: list[dict] = []  # id, t, src, text, raw, fmt, merged
+        self.cleared: list[dict] = []  # phrases removed by «Очистить»: kept only for the PDF export
         self._by_id: dict[int, dict] = {}
         self._next_id = 1
         self.partials: dict[str, tuple[datetime, str]] = {}
@@ -102,6 +103,8 @@ class Session(QObject):
             cap.error.connect(lambda t, k=kind: self._on_capture_error(k, t))
             cap.start()
             self.captures[kind] = cap
+            if cap.paused:  # a muted or paused source does not open its device, so «opened» will not come
+                self.source_state.emit(kind, self._state_of(kind), "")
 
     def stop_captures(self) -> None:
         for cap in self.captures.values():
@@ -233,10 +236,16 @@ class Session(QObject):
             parent["raw"] += " " + child["raw"]
             self.merged.emit(uid, into)
 
+    def forget(self) -> None:
+        """The assistant forgets the transcript so far, but it stays on screen (and in copy / PDF export)."""
+        for u in self.utterances:
+            u["forgot"] = True
+
     def clear(self) -> None:
         """Start over: empty transcript, fresh recognition context."""
         for src in list(self.partials):
             self._drop_partial(src)
+        self.cleared += [u for u in self.utterances if not u["merged"]]
         self.utterances.clear()
         self._by_id.clear()
         self.formatter.reset()
@@ -261,7 +270,8 @@ class Session(QObject):
 
     def transcript_for_prompt(self, minutes: int) -> tuple[str, str]:
         """Returns (transcript, header). minutes = 0 means the whole session."""
-        everything = self._live()
+        everything = [u for u in self._live() if not u.get("forgot")]
+        forgot = len(everything) != len(self._live())
         live = everything
         if minutes:
             cutoff = datetime.now() - timedelta(minutes=minutes)
@@ -276,7 +286,7 @@ class Session(QObject):
             text = text[text.find("\n") + 1:]
         if not text:
             return "", ""
-        whole = not truncated and len(live) == len(everything)
+        whole = not truncated and len(live) == len(everything) and not forgot
         header = f"Запись идёт с {self.started:%H:%M:%S}. " + (
             "Ниже транскрипт всей записи." if whole else
             f"Ниже транскрипт с {text[1:9]}; более ранняя часть записи не включена.")
@@ -288,3 +298,18 @@ class Session(QObject):
 
     def transcript_text(self) -> str:
         return "\n".join(self._line(u) for u in self._live())
+
+    def transcript_rows(self, old: bool = False) -> list[dict]:
+        """For the PDF export: [{t, src, text, old}] in time order. old: also what the assistant forgot and what was
+        cleared (old = "forgot" | "cleared" on those rows), else only what it still knows."""
+        rows = [(u, "forgot" if u.get("forgot") else "") for u in self._live()]
+        rows += [(u, "cleared") for u in self.cleared]
+        if not old:
+            rows = [(u, o) for u, o in rows if not o]
+        rows.sort(key=lambda r: r[0]["t"])
+        return [{"t": f"{u['t']:%H:%M:%S}", "src": u["src"], "text": u["fmt"] or u["text"], "old": o} for u, o in rows]
+
+    def transcript_counts(self) -> tuple[int, int]:
+        """(phrases the assistant knows, all phrases including forgotten and cleared ones)."""
+        live = self._live()
+        return sum(1 for u in live if not u.get("forgot")), len(live) + len(self.cleared)

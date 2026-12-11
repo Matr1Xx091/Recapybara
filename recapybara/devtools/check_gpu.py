@@ -1,9 +1,9 @@
-"""Checks that faster-whisper really runs on the GPU: python tools\\check_gpu.py [model]"""
+"""Checks that faster-whisper really runs on the GPU: python -m recapybara.devtools.check_gpu [model]"""
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # the project folder
 from recapybara.app import setup_environment  # noqa: E402
 
 setup_environment()

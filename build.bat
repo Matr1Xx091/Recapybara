@@ -13,7 +13,7 @@ set "PY=%~dp0.venv\Scripts\python.exe"
 "%PY%" -m PyInstaller --noconfirm --clean --distpath "%~dp0." --workpath "%TEMP%\recapybara2-build" Recapybara.spec || goto :error
 
 echo.
-echo Готово: Recapybara 2.1.exe
+echo Готово: Recapybara 2.2.exe
 exit /b 0
 
 :error

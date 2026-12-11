@@ -60,7 +60,7 @@ class Overlay(QWidget):
     def _fit(self) -> None:
         p = self.parent()
         self.setGeometry(0, 0, p.width(), p.height())
-        w = min(440, self.width() - 32)
+        w = min(560 if getattr(self._content, "wide", False) else 440, self.width() - 32)
         self.card.setFixedWidth(w)
         h = self.card.heightForWidth(w) if self.card.hasHeightForWidth() else self.card.sizeHint().height()
         h = min(max(h, self.card.minimumSizeHint().height()), self.height() - 32)

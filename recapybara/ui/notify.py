@@ -70,6 +70,7 @@ class Toast(QWidget):
     Nothing under it moves. show_message() keeps the old Banner interface."""
 
     posted = Signal(str, str, object)  # text, kind, action: for the session history
+    action_used = Signal(object)  # the action tuple whose button was pressed: its button goes away everywhere
 
     MAX_W = 460
     SH = 12  # room for the shadow around the card
@@ -320,7 +321,7 @@ class Toast(QWidget):
         part = self._part(e.position())
         if part != self._hover:
             self._hover = part
-            self.setToolTip("Закрыть" if part == "close" else ("" if part == "action" else "Нажмите, чтобы закрыть"))
+            self.setToolTip("Закрыть" if part == "close" else "")  # no hint over the card itself
             self.update()
 
     def leaveEvent(self, e) -> None:
@@ -337,6 +338,7 @@ class Toast(QWidget):
         action, self._action = (self._action, None) if part == "action" else (None, self._action)
         self.dismiss()
         if action:
+            self.action_used.emit(action)
             action[1]()
 
 
@@ -548,7 +550,7 @@ class _Row(QFrame):
                             " border-radius: 11px; padding: 2px 12px; font-size: 9pt; font-weight: 600; }}"
                             f"QPushButton:hover {{ color: {theme.TEXT};"
                             f" background: {_alpha(color, 80).name(QColor.NameFormat.HexArgb)}; }}")
-            b.clicked.connect(lambda: on_action(entry["action"][1]))
+            b.clicked.connect(lambda: on_action(entry["action"]))
             ar = QHBoxLayout()
             ar.setContentsMargins(0, 4, 0, 0)
             ar.addWidget(b)
@@ -576,6 +578,7 @@ class NotifyPopup(QWidget):
 
     cleared = Signal()
     mode_changed = Signal(str)
+    action_used = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
@@ -720,9 +723,12 @@ class NotifyPopup(QWidget):
         QTimer.singleShot(0, self._fit)  # the wrapped hint gets its new height only after a relayout
         self.mode_changed.emit(mode)
 
-    def _run(self, callback) -> None:
+    def _run(self, action) -> None:
+        if not action:
+            return
         self.hide()
-        callback()
+        self.action_used.emit(action)
+        action[1]()
 
     def _clear(self) -> None:
         self.cleared.emit()

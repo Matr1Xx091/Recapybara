@@ -30,6 +30,10 @@
   .empty { color: var(--faint); text-align: center; margin-top: 26px;
            user-select: none; -webkit-user-select: none; cursor: default; }
   .orig { display: none; }
+  .line.forgot { opacity: .42; }
+  .forgot-mark { display: flex; align-items: center; gap: 10px; margin: 8px 0 6px; color: var(--faint);
+                 font-size: 11px; user-select: none; -webkit-user-select: none; }
+  .forgot-mark::before, .forgot-mark::after { content: ""; flex: 1; border-top: 1px dashed #3a4150; }
   .line:hover .orig { display: block; grid-column: 3; color: var(--faint); font-size: 11.5px; }
 </style>
 </head>
@@ -95,6 +99,17 @@
       const d = row('partial', time, src, withMath(text));
       d.id = 'p-' + src;
       if (p) p.replaceWith(d); else partials.appendChild(d);
+    });
+  }
+  function markForgotten(text) {
+    const fresh = lines.querySelectorAll('.line:not(.forgot)');
+    if (!fresh.length) return;
+    stick(() => {
+      fresh.forEach((d) => d.classList.add('forgot'));
+      const m = document.createElement('div');
+      m.className = 'forgot-mark';
+      m.textContent = text;
+      lines.appendChild(m);
     });
   }
   function clearAll() {

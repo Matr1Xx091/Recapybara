@@ -129,9 +129,22 @@ class AudioCapture(QThread):
             ctypes.windll.ole32.CoUninitialize()
 
     def _run(self) -> None:
+        idle = False
         while not self._stop.is_set():
+            if self.paused:
+                # muted or paused: the device is closed, so Windows stops showing «the microphone is in use»
+                if not idle:
+                    idle = True
+                    self.level.emit(0.0)
+                    if self.sink is not None:
+                        self.sink.reset()
+                if self._stop.wait(0.1):
+                    break
+                continue
+            idle = False
             try:
                 self._capture()
+                continue  # returned on its own: paused, the device is closed until sound is wanted again
             except Exception as e:  # noqa: BLE001 - device errors must never kill the app
                 self.level.emit(0.0)
                 self.error.emit(f"{self._title()}: {self._describe(e)}. Пробую переподключиться… "
@@ -204,8 +217,9 @@ class AudioCapture(QThread):
         resampler = soxr.ResampleStream(rate, TARGET_RATE, 1, dtype="float32", quality="HQ")
         last_level = 0.0
         last_data = time.monotonic()
-        was_paused = False
         while not self._stop.is_set():
+            if self.paused:
+                return
             try:
                 data = buf.get(timeout=0.2)
             except queue.Empty:
@@ -221,12 +235,7 @@ class AudioCapture(QThread):
             last_data = time.monotonic()
 
             if self.paused:
-                if not was_paused and self.sink is not None:
-                    self.sink.reset()
-                was_paused = True
-                self.level.emit(0.0)
-                continue
-            was_paused = False
+                return  # _run closes the stream and waits until the sound is wanted again
 
             x = np.frombuffer(data, dtype=np.float32)
             if channels > 1:

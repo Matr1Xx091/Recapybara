@@ -12,7 +12,7 @@
 <style>
   @page { size: A4; margin: 16mm 15mm 18mm; }
   :root { --text: #1b1e27; --muted: #5b6372; --faint: #8a91a0; --border: #dfe2ea; --accent: #4f5fd6;
-          --soft: #f3f4fb; --code: #2b3270; }
+          --soft: #f3f4fb; --code: #2b3270; --them: #1f78b4; --me: #c0661a; }
   html, body { margin: 0; background: #fff; color: var(--text); }
   body { font: 11pt/1.55 "Segoe UI Variable Text", "Segoe UI", sans-serif; }
   header.doc { display: flex; align-items: center; gap: 12px; padding-bottom: 12px; margin-bottom: 18px;
@@ -56,6 +56,30 @@
   .katex-display { margin: .6em 0; break-inside: avoid; }
   .rawmath { font-family: "Cambria Math", Cambria, serif; font-style: italic; color: var(--code); }
   .error { color: #b3261e; background: #fdf0ef; border: 1px solid #f3c7c3; border-radius: 8px; padding: 8px 11px; }
+  /* transcript: time · who · what was said */
+  .transcript.after { break-before: page; }
+  .transcript h2 { font-size: 14pt; margin: 0 0 4px; display: flex; align-items: center; gap: 10px; }
+  .transcript h2::before { content: ""; width: 4px; height: 18px; border-radius: 2px; background: var(--accent); }
+  .tinfo { color: var(--faint); font-size: 9pt; margin: 0 0 12px; }
+  .legend { display: flex; gap: 14px; font-size: 9pt; color: var(--muted); margin: 0 0 12px; }
+  .legend span::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+                         margin-right: 5px; vertical-align: 1px; }
+  .legend .them::before { background: var(--them); } .legend .me::before { background: var(--me); }
+  .tl { display: grid; grid-template-columns: 52px 30px 1fr; column-gap: 8px; padding: 3px 0 3px 8px;
+        border-left: 2px solid transparent; break-inside: avoid; font-size: 10.5pt; line-height: 1.5; }
+  .tl.them { border-left-color: #cfe6f5; } .tl.me { border-left-color: #f6dfc4; }
+  .tl.me { background: #fffaf3; }
+  .tl .t { color: var(--faint); font-size: 8.5pt; font-variant-numeric: tabular-nums; padding-top: 2px; }
+  .tl .w { font-weight: 650; } .tl.them .w { color: var(--them); } .tl.me .w { color: var(--me); }
+  .tl .x { overflow-wrap: anywhere; }
+  /* what the assistant forgot or what was cleared from the screen: paler, with a dashed edge and a tag */
+  .tag { font-size: 8pt; font-weight: 600; color: #8a6d1f; background: #fbf3dc; border: 1px dashed #d9bf73;
+         border-radius: 5px; padding: 0 6px; }
+  .entry.old .answer, .entry.old .question { opacity: .62; }
+  .entry.old { border-left: 3px dashed #d9bf73; padding-left: 12px; }
+  .entry.old .num { background: #b8a160; }
+  .tl.old { opacity: .55; border-left: 2px dashed #d9bf73 !important; background: #fdfaf0; }
+  .tl.old .t::after { content: attr(data-old); display: block; font-size: 7pt; color: #8a6d1f; }
   footer.doc { margin-top: 26px; color: var(--faint); font-size: 8.5pt; text-align: center; }
 </style>
 </head>
@@ -104,13 +128,30 @@
     let html = '<header class="doc">' + (data.icon ? '<img src="' + esc(data.icon) + '">' : '') +
       '<div><h1>' + inline(data.title) + '</h1><div class="sub">' + esc(data.subtitle) + '</div></div></header>';
     data.entries.forEach((e, i) => {
-      html += '<section class="entry' + (data.pageBreaks && i > 0 ? ' newpage' : '') + '">' +
+      const OLD = { forgot: 'забыто ассистентом', cleared: 'очищено с экрана' };
+      html += '<section class="entry' + (data.pageBreaks && i > 0 ? ' newpage' : '') + (e.old ? ' old' : '') + '">' +
         '<div class="meta"><span class="num">' + e.n + '</span><span class="kind">' + esc(e.kind) + '</span>' +
+        (e.old ? '<span class="tag">' + OLD[e.old] + '</span>' : '') +
         '<span class="when">' + esc(e.time) + (e.seconds ? ' · ответ за ' + e.seconds + ' с' : '') + '</span></div>' +
         (e.note ? '<div class="question"><b>Вопрос:</b> ' + inline(e.note) + '</div>' : '') +
         '<div class="answer">' + (e.md ? toHtml(e.md) : '') + '</div>' +
         (e.error ? '<div class="error">' + esc(e.error) + '</div>' : '') + '</section>';
     });
+    if (data.transcript && data.transcript.rows.length) {
+      const t = data.transcript;
+      html += '<section class="transcript' + (data.entries.length ? ' after' : '') + '">' +
+        (data.transcriptOnly ? '' : '<h2>Транскрипт</h2>') +
+        '<div class="tinfo">' + esc(t.info) + '</div>' +
+        '<div class="legend"><span class="them">Они — звук компьютера</span><span class="me">Я — микрофон</span></div>';
+      const LABEL = { them: 'Они', me: 'Я' };
+      t.rows.forEach((r) => {
+        const old = { forgot: 'забыто', cleared: 'очищено' }[r.old] || '';
+        html += '<div class="tl ' + r.src + (old ? ' old' : '') + '"' + (old ? ' data-old="' + old + '"' : '') +
+          '><span class="t"' + (old ? ' data-old="' + old + '"' : '') + '>' + esc(r.t) + '</span><span class="w">' +
+          (LABEL[r.src] || '') + '</span><span class="x">' + inline(r.text) + '</span></div>';
+      });
+      html += '</section>';
+    }
     html += '<footer class="doc">' + esc(data.footer || '') + '</footer>';
     document.title = data.title.replace(/\$/g, '');
     return html;

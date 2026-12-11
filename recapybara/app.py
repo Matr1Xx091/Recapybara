@@ -4,7 +4,7 @@ from pathlib import Path
 
 from recapybara.core.paths import FROZEN, app_root, resource
 
-APP_NAME = "Recapybara 2.1"
+APP_NAME = "Recapybara 2.2"
 
 
 def setup_cuda_dll_paths() -> None:

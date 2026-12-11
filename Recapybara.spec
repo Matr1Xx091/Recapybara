@@ -30,7 +30,7 @@ exe = EXE(
     a.scripts,
     a.binaries,
     a.datas,
-    name="Recapybara 2.1",
+    name="Recapybara 2.2",
     console=False,
     icon="recapybara/assets/icon.ico",
     upx=False,

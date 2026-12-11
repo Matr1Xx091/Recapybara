@@ -1,11 +1,13 @@
 """Small round button that stays on screen while the docked window is hidden; a click brings the window back."""
-from PySide6.QtCore import QPoint, QRectF, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QAction, QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QLabel, QMenu, QWidget, QWidgetAction
 
 from recapybara.ui import icons, theme
 
-SIZE = 50
+SIZE = 52
+# the circle shows the middle of the app icon: its blue background fills the whole circle, the capybara is large
+ICON_ZOOM = 1.22
 
 
 class ReturnBubble(QWidget):
@@ -22,8 +24,8 @@ class ReturnBubble(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setFixedSize(SIZE, SIZE)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Recapybara 2.1: открыть окно\nМожно перетащить, правый клик — меню")
-        self._pix = QIcon(icon_path).pixmap(32, 32)
+        self.setToolTip("Recapybara 2.2: открыть окно\nМожно перетащить, правый клик — меню")
+        self._img = QImage(icon_path)
         self._hover = False
         self._press: QPoint | None = None
         self._origin = QPoint()
@@ -32,13 +34,29 @@ class ReturnBubble(QWidget):
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(2, 2, SIZE - 4, SIZE - 4)
-        p.setBrush(QColor(theme.ACCENT_SOFT if self._hover else theme.SURFACE))
-        p.setPen(QPen(QColor(theme.ACCENT if self._hover else theme.BORDER_STRONG), 1.5))
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        r = QRectF(3, 3, SIZE - 6, SIZE - 6)
+        # soft shadow under the circle
+        p.setPen(Qt.PenStyle.NoPen)
+        for i, a in ((3, 30), (2, 45), (1, 60)):
+            p.setBrush(QColor(0, 0, 0, a))
+            p.drawEllipse(r.adjusted(-i, -i + 1.5, i, i + 1.5))
+        # solid round background in the icon's own blue, then the icon itself, clipped to the circle
+        grad = QLinearGradient(QPointF(0, r.top()), QPointF(0, r.bottom()))
+        grad.setColorAt(0, QColor("#7a86ff"))
+        grad.setColorAt(1, QColor("#4a48c9"))
+        p.setBrush(grad)
         p.drawEllipse(r)
-        dpr = self._pix.devicePixelRatio() or 1
-        w = self._pix.width() / dpr
-        p.drawPixmap(int((SIZE - w) / 2), int((SIZE - w) / 2), self._pix)
+        clip = QPainterPath()
+        clip.addEllipse(r)
+        p.save()
+        p.setClipPath(clip)
+        side = r.width() * ICON_ZOOM
+        p.drawImage(QRectF(r.center().x() - side / 2, r.center().y() - side / 2, side, side), self._img)
+        p.restore()
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor("#ffffff") if self._hover else QColor(255, 255, 255, 70), 2 if self._hover else 1.2))
+        p.drawEllipse(r.adjusted(0.6, 0.6, -0.6, -0.6))
 
     def enterEvent(self, _e) -> None:
         self._hover = True

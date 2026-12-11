@@ -5,7 +5,7 @@ from pathlib import Path
 
 from recapybara.core.paths import app_root
 
-APP_NAME = "Recapybara 2.1"
+APP_NAME = "Recapybara 2.2"
 MAX_RECENT_FOLDERS = 6
 
 DEFAULT_HOTKEYS = {
@@ -24,7 +24,7 @@ GROQ_CHUNKS = {"short": "Чаще", "balanced": "Баланс", "long": "Реж�
 GROQ_CHUNK_MS = {"short": (2500, 6000), "balanced": (4000, 8000), "long": (7000, 15000)}
 WHISPER_MODELS = {"tiny": "tiny", "base": "base", "small": "small", "medium": "medium", "large-v3-turbo": "turbo"}
 LLM_PROVIDERS = {"claude": "Claude Code", "gemini": "Gemini API"}
-CLAUDE_MODELS = {"sonnet": "Sonnet", "opus": "Opus", "haiku": "Haiku"}
+CLAUDE_MODELS = {"haiku": "Haiku", "sonnet": "Sonnet", "opus": "Opus"}  # from the lightest to the strongest
 GEMINI_TIERS = {"auto": "Авто", "free": "Free", "tier1": "Tier 1", "tier2": "Tier 2", "tier3": "Tier 3"}
 GEMINI_TIER_INFO = {
     "free": "Бесплатный план: без карты, у каждой модели свой небольшой дневной и минутный лимит "
@@ -138,6 +138,7 @@ class Settings:
     answer_language: str = ""
     claude_model: str = "sonnet"
     claude_effort: str = "low"
+    claude_hidden: list = field(default_factory=list)  # Claude models the model test found unavailable
     answer_graphics: bool = True  # the assistant may draw charts, diagrams and pictures in answers
     answer_justify: bool = True  # answer text stretched to the full width (False: lines end ragged on the right)
     shot_open: bool = True  # a double click on a screenshot in the strip opens it large
@@ -163,6 +164,8 @@ class Settings:
     transcript_dir: str = field(default_factory=default_transcript_dir)
     export_dir: str = field(default_factory=default_export_dir)
     export_open: bool = True
+    export_last: dict = field(default_factory=dict)  # the last choices in the PDF export card
+    forget_last: dict = field(default_factory=dict)  # the last choices in the «Забыть или очистить» card
     hide_from_capture: bool = True
     close_to_tray: bool = True
     show_on_answer: bool = True
@@ -281,6 +284,7 @@ class Settings:
         s.groq_api_key = s.groq_api_key.strip()
         if not s.groq_api_key:
             s.groq_api_key = os.environ.get("GROQ_API_KEY", "").strip()
+        s.claude_hidden = [m for m in s.claude_hidden if m in CLAUDE_MODELS and m != s.claude_model]
         if s.claude_model not in CLAUDE_MODELS:
             s.claude_model = "sonnet"
         if s.claude_effort not in EFFORTS:

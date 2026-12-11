@@ -175,6 +175,8 @@ class SessionPage(QWidget):
     history = Signal(int)
     copy_transcript = Signal()
     clear_transcript = Signal()
+    clear_answers = Signal()
+    export_transcript = Signal()
     snap = Signal()
     clear_shots = Signal()
     export = Signal()
@@ -202,11 +204,14 @@ class SessionPage(QWidget):
         self.transcript_info.setObjectName("faint")
         copy_tr = tool_button("copy", "Скопировать весь транскрипт", size=15)
         copy_tr.clicked.connect(self.copy_transcript)
-        clear_tr = tool_button("trash", "Начать заново: очистить транскрипт и ответы", size=15)
+        export_tr = tool_button("export", "Экспорт транскрипта в PDF", size=15)
+        export_tr.clicked.connect(self.export_transcript)
+        clear_tr = tool_button("trash", "Забыть или очистить транскрипт (и ответы, если нужно)", size=15)
         clear_tr.clicked.connect(self.clear_transcript)
         th.addWidget(tt)
         th.addWidget(self.transcript_info, 1)
         th.addWidget(copy_tr)
+        th.addWidget(export_tr)
         th.addWidget(clear_tr)
         self.transcript = TranscriptView()
         tl.addLayout(th)
@@ -300,10 +305,11 @@ class SessionPage(QWidget):
         self.stop_btn.clicked.connect(self.stop)
         copy = tool_button("copy", "Копировать ответ", size=15)
         copy.clicked.connect(self.copy)
-        self.export_btn = tool_button("export", "Экспорт в PDF: этот ответ или все ответы сессии", size=15)
+        self.export_btn = tool_button("export", "Экспорт в PDF: этот ответ или все ответы сессии, можно вместе с "
+                                      "транскриптом", size=15)
         self.export_btn.clicked.connect(self.export)
-        new = tool_button("rotate", "Новый диалог: ассистент забудет прошлые вопросы, но не материалы", size=15)
-        new.clicked.connect(self.new_dialog)
+        forget = tool_button("trash", "Забыть или очистить ответы (и транскрипт, если нужно)", size=15)
+        forget.clicked.connect(self.clear_answers)
         # which model answered: a small pill right after the status line
         self.model_tag = QLabel()
         self.model_tag.setStyleSheet(f"color: {theme.MUTED}; border: 1px solid {theme.BORDER_STRONG}; "
@@ -315,7 +321,7 @@ class SessionPage(QWidget):
         ah.addWidget(self.state, 1)
         ah.addWidget(self.model_tag)
         ah.addSpacing(4)
-        for w in (self.prev_btn, self.hist_label, self.next_btn, self.stop_btn, copy, self.export_btn, new):
+        for w in (self.prev_btn, self.hist_label, self.next_btn, self.stop_btn, copy, self.export_btn, forget):
             ah.addWidget(w)
         self.answer = AnswerView()
         al.addLayout(ah)

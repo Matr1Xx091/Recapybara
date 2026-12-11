@@ -299,6 +299,7 @@ class AiPopup(QWidget):
         self._s = s
         self.provider.set_value(s.llm_provider)
         self.claude_model.set_value(s.claude_model)
+        self.claude_model.set_hidden(s.claude_hidden)
         self.effort.set_value(s.claude_effort)
         self.gemini_model.clear()
         models = [tuple(m) for m in s.gemini_models] or [(s.gemini_model, s.gemini_model)]

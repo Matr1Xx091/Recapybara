@@ -24,7 +24,7 @@ def safe_name(text: str, limit: int = 60) -> str:
 def entry_data(n: int, e: dict) -> dict:
     return {"n": n, "kind": KIND_NAMES.get(e["title"], e["title"]), "time": e["time"],
             "seconds": f"{e['seconds']:.1f}".replace(".", ",") if e.get("seconds") else "",
-            "note": e.get("note", ""), "md": e.get("md", ""), "error": e.get("error", "")}
+            "note": e.get("note", ""), "md": e.get("md", ""), "error": e.get("error", ""), "old": e.get("old", "")}
 
 
 def _plain(text: str) -> str:
@@ -125,20 +125,52 @@ class PdfExporter(QObject):
             self.page = None
 
 
-def document(entries: list[tuple[int, dict]], session_started: str, page_breaks: bool, justify: bool = True) -> dict:
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} {one}"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return f"{n} {few}"
+    return f"{n} {many}"
+
+
+def transcript_block(rows: list[dict]) -> dict:
+    """rows: [{t, src, text}] -> the transcript part of a document, with a short summary line."""
+    rows = [dict(r, text=re.sub(r"\$\$([\s\S]+?)\$\$", r"$\1$", r["text"])) for r in rows]  # inline in a line
+    them = sum(1 for r in rows if r["src"] == "them")
+    span = f"{rows[0]['t'][:5]}–{rows[-1]['t'][:5]}" if rows else ""
+    old = sum(1 for r in rows if r.get("old"))
+    info = " · ".join(x for x in (span, _plural(len(rows), "фраза", "фразы", "фраз"),
+                                  f"«Они» {them}, «Я» {len(rows) - them}",
+                                  f"забытых и очищенных {old} (помечены)" if old else "") if x)
+    return {"rows": rows, "info": info}
+
+
+def transcript_document(rows: list[dict], session_started: str) -> dict:
+    when = datetime.now().strftime("%d.%m.%Y %H:%M")
+    return {"title": "Транскрипт сессии", "subtitle": f"Recapybara 2.2 · сессия от {session_started}",
+            "icon": "../icon.png", "pageBreaks": False, "justify": False, "entries": [],
+            "transcript": transcript_block(rows), "transcriptOnly": True,
+            "footer": f"Экспортировано из Recapybara 2.2 {when}"}
+
+
+def document(entries: list[tuple[int, dict]], session_started: str, page_breaks: bool, justify: bool = True,
+             transcript: list[dict] | None = None) -> dict:
     when = datetime.now().strftime("%d.%m.%Y %H:%M")
     if len(entries) == 1:
         e = entries[0][1]
         title = e.get("note") or KIND_NAMES.get(e["title"], "Ответ")
         title = title if len(title) <= 90 else title[:88].rstrip() + "…"
         model = f" · {e['model']}" if e.get("model") else ""
-        subtitle = f"Recapybara 2.1 · ответ от {e['time']}{model} · сессия от {session_started}"
+        subtitle = f"Recapybara 2.2 · ответ от {e['time']}{model} · сессия от {session_started}"
     else:
         n = len(entries)
         word = "ответ" if n % 10 == 1 and n % 100 != 11 else "ответа" if 2 <= n % 10 <= 4 and not \
             12 <= n % 100 <= 14 else "ответов"
         title = "Ответы за сессию"
-        subtitle = f"Recapybara 2.1 · сессия от {session_started} · {n} {word}"
+        subtitle = f"Recapybara 2.2 · сессия от {session_started} · {n} {word}"
+    if transcript:
+        subtitle += " · с транскриптом"
     return {"title": title, "subtitle": subtitle, "icon": "../icon.png", "pageBreaks": page_breaks, "justify": justify,
-            "footer": f"Экспортировано из Recapybara 2.1 {when}",
-            "entries": [entry_data(n, e) for n, e in entries]}
+            "footer": f"Экспортировано из Recapybara 2.2 {when}",
+            "entries": [entry_data(n, e) for n, e in entries],
+            "transcript": transcript_block(transcript) if transcript else None}

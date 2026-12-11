@@ -217,6 +217,11 @@ class Segmented(QFrame):
         for k, b in self.buttons.items():
             b.setChecked(k in keys)
 
+    def set_hidden(self, keys: list[str]) -> None:
+        """Buttons for these keys disappear (the chosen one always stays)."""
+        for k, b in self.buttons.items():
+            b.setVisible(k not in keys or b.isChecked())
+
 
 class LevelBar(QWidget):
     def __init__(self, color: str = theme.OK, parent=None, height: int = 6):

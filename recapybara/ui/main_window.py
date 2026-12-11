@@ -21,12 +21,14 @@ from recapybara.claude.session import BUSY, ERROR, OFF, READY, STARTING, WARMING
 from recapybara.core.hotkeys import GlobalHotkeys
 from recapybara.core.paths import resource
 from recapybara.core.session import Session
-from recapybara.core.settings import Settings
+from recapybara.core.settings import CLAUDE_MODELS, GROQ_MODELS, Settings
+from recapybara.claude import model_test
 from recapybara.ui import icons, theme, winstyle
 from recapybara.core.usage import GeminiUsage, GroqUsage, UsageStats
 from recapybara.ui import exporter
 from recapybara.ui.bubble import ReturnBubble
-from recapybara.ui.export_dialog import ExportDialog
+from recapybara.ui.export_dialog import ExportDialog, ForgetDialog
+from recapybara.ui.model_test import ModelTestCard
 from recapybara.ui.overlay import Overlay, confirm_card
 from recapybara.ui.stt_view import AiPopup, SttChip, SttPopup, chip_color
 from recapybara.ui.cursor_guard import CursorGuard
@@ -37,7 +39,7 @@ from recapybara.ui.notify import LogoBell, NotifyPopup, Toast
 from recapybara.ui.session_page import SessionPage
 from recapybara.ui.settings_page import SettingsPage
 
-APP_TITLE = "Recapybara 2.1"
+APP_TITLE = "Recapybara 2.2"
 MODE_TITLES = {"speech": "По речи", "screen": "По экрану", "both": "Речь + экран", "note": "Вопрос"}
 CLAUDE_STATES = {  # {ai} = Claude | Gemini
     OFF: ("{ai} выключен", theme.FAINT), STARTING: ("{ai} запускается", theme.WARN),
@@ -111,8 +113,13 @@ class SourceChip(QWidget):
         action = "включить" if muted else "выключить"
         self.setToolTip(f"{head}\n{'Звук выключен: не слушаю. ' if muted else ''}Нажмите, чтобы {action} {self.what}")
 
+    def mousePressEvent(self, e) -> None:
+        # taken here: otherwise the press goes on to the window, which in the floating mode starts dragging it
+        # by the header and the click never arrives
+        e.accept()
+
     def mouseReleaseEvent(self, e) -> None:
-        if e.button() == Qt.MouseButton.LeftButton and self.state != "off":
+        if e.button() == Qt.MouseButton.LeftButton and self.state != "off" and self.rect().contains(e.position().toPoint()):
             self.clicked.emit()
 
 
@@ -154,6 +161,7 @@ class MainWindow(QWidget):
     _materials_ready = Signal(int, list)
     _ctx_shot_ready = Signal(str, str, str)  # base64, time, error
     _limits_ready = Signal(object)  # rate_limit_info or None
+    _verified = Signal(str, bool, str)  # what (groq | claude | gemini), works, details: the check after a restart
 
     def __init__(self, settings: Settings):
         super().__init__()
@@ -163,6 +171,7 @@ class MainWindow(QWidget):
         self.assistants = {"claude": ClaudeSession(self), "gemini": GeminiSession(self)}
         self.hotkeys: GlobalHotkeys | None = None
         self.history: list[dict] = []
+        self._cleared_answers: list[dict] = []  # answers removed by «Очистить»: kept only for the PDF export
         self.view_index = -1
         self._active_entry: dict | None = None
         self._ask_started = 0.0
@@ -228,6 +237,8 @@ class MainWindow(QWidget):
         self.assistants["gemini"].key_changed.connect(self._on_key_auto_switched)
         self._apply_gemini_keys()
         self._limits_ready.connect(self._on_probe_done)
+        self._verified.connect(self._on_verified)
+        self._verifying = ""  # "retry" | "check": the assistant was just restarted from a notification
         self._tick = QTimer(self, interval=500)
         self._tick.timeout.connect(self._update_thinking)
         self._show_setup()
@@ -329,7 +340,6 @@ class MainWindow(QWidget):
         self.notes_popup.cleared.connect(self._clear_notes)
         self.notes_popup.mode_changed.connect(self._set_notify_mode)
         self._notes: list[dict] = []
-        self._notes_seen = 0
         self.usage_popup = UsagePopup(self)
         self.usage_popup.refresh.connect(lambda: self._probe_limits(force=True))
         self.chips_w = QWidget()
@@ -338,12 +348,16 @@ class MainWindow(QWidget):
         # floats over the bottom of the window: nothing moves
         self.banner = Toast(self, bottom=self._toast_bottom)
         self.banner.posted.connect(self._log_note)
+        self.banner.action_used.connect(self._action_used)
+        self.notes_popup.action_used.connect(self._action_used)
+        self._unread: list[str] = []  # kinds of notifications not seen yet, repeats included
         self._apply_notify_mode()
 
         # pages
         self.settings_page = SettingsPage(self.settings, before_refresh=self._suspend_capture_for_refresh)
         self.settings_page.opacity_preview.connect(self._preview_opacity)
         self.settings_page.window_pref.connect(self._on_window_pref)
+        self.settings_page.test_models.connect(self.run_model_test)
         self.primary = QPushButton("Начать сессию")
         self.primary.setObjectName("primary")
         self.primary.setIcon(icons.icon("play", "#0c0f22", 16))
@@ -368,10 +382,11 @@ class MainWindow(QWidget):
         self.page.send_note.connect(lambda: self.ask("note"))
         self.page.stop.connect(self.stop_answer)
         self.page.copy.connect(self.copy_answer)
-        self.page.new_dialog.connect(self.new_dialog)
         self.page.history.connect(self._history_step)
         self.page.copy_transcript.connect(self._copy_transcript)
-        self.page.clear_transcript.connect(self.start_over)
+        self.page.clear_transcript.connect(lambda: self.start_over(False))
+        self.page.clear_answers.connect(lambda: self.start_over(True))
+        self.page.export_transcript.connect(self.export_transcript)
         self.page.snap.connect(self.snap_context)
         self.page.clear_shots.connect(self.clear_shots)
         self.page.resend_shot.connect(self.resend_shot)
@@ -572,6 +587,7 @@ class MainWindow(QWidget):
         self.page.transcript.clear_all()
         self.page.transcript_info.setText("")
         self.history.clear()
+        self._cleared_answers = []
         self.view_index = -1
         self._forget_before = 0
         self._session_started = datetime.now()
@@ -899,10 +915,19 @@ class MainWindow(QWidget):
         edges = self._edges(p)
         if edges:
             self.windowHandle().startSystemResize(edges)
-        elif not self._docked() and p.y() < self.stack.geometry().top():
+        elif not self._docked() and p.y() < self.stack.geometry().top() and not self._clickable_at(p):
             self.windowHandle().startSystemMove()
         else:
             super().mousePressEvent(e)
+
+    def _clickable_at(self, p) -> bool:
+        """A chip or button under the mouse (they have a «clicked» signal): a press there is a click, not a drag."""
+        w = self.childAt(p)
+        while w is not None and w is not self:
+            if hasattr(w, "clicked") and not (w is self.logo and not self.logo.active):  # the setup logo drags
+                return True
+            w = w.parentWidget()
+        return False
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
@@ -1068,7 +1093,7 @@ class MainWindow(QWidget):
 
     def _on_final(self, uid: int, src: str, ts: str, text: str) -> None:
         self.page.transcript.add_final(uid, ts, src, text)
-        self.page.transcript_info.setText(plural(len(self.session._live()), "фраза", "фразы", "фраз"))
+        self._update_transcript_info()
         self._auto_check(src, text)
 
     def _auto_check(self, src: str, text: str) -> None:
@@ -1102,32 +1127,72 @@ class MainWindow(QWidget):
 
     def _on_merged(self, uid: int, _into: int) -> None:
         self.page.transcript.remove_line(uid)
-        self.page.transcript_info.setText(plural(len(self.session._live()), "фраза", "фразы", "фраз"))
+        self._update_transcript_info()
 
-    def start_over(self) -> None:
+    def start_over(self, _from_answers: bool = False) -> None:
+        """The «Забыть или очистить» card; it starts with the choices made the last time."""
         if not self.session:
             return
-        self.confirm("Начать заново", f"Очистить транскрипт и ответы? {self._ai()} забудет этот разговор. "
-                     "Материалы и скрины останутся (у скринов своя кнопка очистки).", "Очистить", self._do_start_over)
+        dlg = ForgetDialog(self._ai(), self.settings.forget_last, has_transcript=bool(self.session._live()),
+                           has_answers=bool(self.history))
+        dlg.rejected.connect(self.overlay.cancel)
 
-    def _do_start_over(self) -> None:
-        if not self.session:
+        def go():
+            c = dlg.choice()
+            self.overlay.dismiss()
+            self.settings.forget_last = {"transcript": c["transcript"], "answers": c["answers"], "how": c["how"]}
+            self.settings.save()
+            self._forget(c["transcript"], c["answers"], c["hide"])
+
+        dlg.accepted.connect(go)
+        self.overlay.open(dlg)
+
+    def _forget(self, transcript: bool, answers: bool, hide: bool) -> None:
+        if not self.session or not (transcript or answers):
             return
         self.stop_answer()
         self._auto_q = ""
-        self.session.clear()
-        self.page.transcript.clear_all()
-        self.page.transcript_info.setText("")
-        self.history.clear()
-        self.view_index = -1
-        self._forget_before = 0
-        self.page.set_history(0, 0)
-        self.page.set_hotkeys(self.settings.hotkeys)
-        self.page.clear_answer()
-        self.page.set_state("Ответ")
+        if transcript:
+            if hide:
+                self.session.clear()
+                self.page.transcript.clear_all()
+            else:
+                self.session.forget()
+                self.page.transcript.mark_forgotten(f"{self._ai()} забыл всё, что выше")
+            self._update_transcript_info()
+        if answers:
+            if hide:
+                self._cleared_answers += [e for e in self.history if e is not self._active_entry]
+                self.history.clear()
+                self.view_index = -1
+                self.page.set_history(0, 0)
+                self.page.set_hotkeys(self.settings.hotkeys)
+                self.page.clear_answer()
+                self.page.set_state("Ответ")
+                self.page.set_model("")
+            else:
+                for e in self.history:
+                    e["forgot"] = True
+                if 0 <= self.view_index < len(self.history):
+                    self._render_entry(self.history[self.view_index])
+            self._forget_before = len(self.history)
+        # the dialog itself remembers both: a fresh one, it gets back only what was not forgotten
         self.claude.restart()
         self._refresh_shots()
-        self.banner.show_message("Начато заново: транскрипт и ответы очищены.", "ok", 4000)
+        what = " и ".join(w for w, on in (("транскрипт", transcript), ("ответы", answers)) if on)
+        how = "убраны с экрана" if hide else "остались на экране"
+        self.banner.show_message(f"{self._ai()} забыл {what}; они {how}. Материалы и скрины остаются.", "ok", 5000)
+        self._update_transcript_info()
+
+    def _update_transcript_info(self) -> None:
+        if not self.session:
+            return
+        live = self.session._live()
+        forgot = sum(1 for u in live if u.get("forgot"))
+        text = plural(len(live), "фраза", "фразы", "фраз") if live else ""
+        if forgot:
+            text += f" · {forgot} забыто"
+        self.page.transcript_info.setText(text)
 
     def _copy_transcript(self) -> None:
         if self.session:
@@ -1462,12 +1527,21 @@ class MainWindow(QWidget):
         else:
             self._notes.append({"t": now, "text": text, "kind": kind, "action": action, "count": 1})
             del self._notes[:-200]
-            self._notes_seen = min(self._notes_seen, len(self._notes))
-        self._update_bell()
-        if self.notes_popup.isVisible():
+        if self.notes_popup.isVisible():  # seen right away
             self.notes_popup.fill(self._notes)
-            self._notes_seen = len(self._notes)
-            self._update_bell()
+        else:
+            self._unread.append(kind)  # every notification counts, a repeat of the same one too
+        self._update_bell()
+
+    def _action_used(self, action) -> None:
+        """A «Перезапустить…» button was pressed (in the toast or in the list): that button is gone everywhere."""
+        changed = False
+        for n in self._notes:
+            if n.get("action") is action:
+                n["action"] = None
+                changed = True
+        if changed and self.notes_popup.isVisible():
+            self.notes_popup.fill(self._notes)
 
     def _apply_notify_mode(self) -> None:
         mode = self.settings.notify_mode if self.settings.notify_mode in ("all", "quiet", "silent") else "all"
@@ -1479,12 +1553,12 @@ class MainWindow(QWidget):
         self.settings.notify_mode = mode
         self.settings.save()
         self._apply_notify_mode()
-        self._notes_seen = len(self._notes)  # what came before the switch counts as seen
+        self._unread.clear()  # what came before the switch counts as seen
         self._update_bell()
 
     def _update_bell(self) -> None:
         mode = self.banner.mode
-        new = self._notes[self._notes_seen:]
+        new = [{"kind": k} for k in self._unread]
         if mode == "quiet":  # the toasts stay, the counter does not
             new = []
         elif mode == "silent":  # only failures are worth a number
@@ -1495,14 +1569,14 @@ class MainWindow(QWidget):
 
     def _clear_notes(self) -> None:
         self._notes.clear()
-        self._notes_seen = 0
+        self._unread.clear()
         self._update_bell()
 
     def _show_notes(self) -> None:
         if not self._toggle_popup(self.notes_popup):
             return
         self.notes_popup.fill(self._notes)
-        self._notes_seen = len(self._notes)
+        self._unread.clear()
         self._update_bell()
         self.notes_popup.show_under(self.bell)
         winstyle.exclude_from_capture(self.notes_popup, self.settings.hide_from_capture)
@@ -1612,6 +1686,10 @@ class MainWindow(QWidget):
             self.page.answer.set_markdown(e["md"], streaming=True)
 
     def _on_done(self, text: str, seconds: float) -> None:
+        if self._verifying:
+            self._verifying = ""
+            took = f"{seconds:.1f}".replace(".", ",")
+            self.banner.show_message(f"{self._ai()} снова работает: ответ получен за {took} с.", "ok", 5000)
         e = self._active_entry
         if not e:
             return
@@ -1622,15 +1700,18 @@ class MainWindow(QWidget):
 
     def _on_failed(self, text: str) -> None:
         retry = self._active_entry is not None
+        again, self._verifying = bool(self._verifying), ""
         if self._active_entry:
             self._fail_entry(text)
         low = text.lower()
         if "лимит" in low or "ключ" in low:  # a restart does not help: the message says what to do
             self.banner.show_message(text, "error", 15000)
             return
-        label = f"Перезапустить {self._ai()}" + (" и повторить" if retry else "")
+        label = f"Перезапустить {self._ai()}" + (" ещё раз" if again else "") + (" и повторить" if retry else "")
         # the answer card already shows the full error: the toast only offers the fix
         short = f"{self._ai()} не ответил." if retry else text
+        if again:
+            short = f"После перезапуска {self._ai()} всё ещё не работает." + ("" if retry else f" {text}")
         self.banner.show_message(short, "error", 15000, action=(label, lambda: self._restart_assistant(retry)))
 
     def _restart_assistant(self, retry: bool) -> None:
@@ -1639,12 +1720,29 @@ class MainWindow(QWidget):
             return
         self.claude.restart()
         last = getattr(self, "_last_ask", None)
-        if retry and last:
+        if retry and last:  # the repeated question is the check: its answer or its error says if it works now
+            self._verifying = "retry"
             mode, note = last
             self.page.note.setText(note)
             self.ask(mode)
-        else:
-            self.banner.show_message(f"{self._ai()} перезапущен.", "ok", 2500)
+        else:  # a real short request to the same model, in the background
+            self._verifying = "check"
+            s = self.settings
+            provider, ai = s.llm_provider, self._ai()
+            self.banner.show_message(f"{ai} перезапущен, проверяю, отвечает ли он…", "info", 0, log=False)
+
+            def work():
+                if provider == "gemini":
+                    r = model_test.test_gemini(s.gemini_api_key, s.gemini_model)
+                else:
+                    r = model_test.test_claude(s.claude_model)
+                detail = f"ответ за {r['seconds']:.1f} с".replace(".", ",") if r["ok"] else r["error"]
+                try:
+                    self._verified.emit(provider, r["ok"], detail)
+                except RuntimeError:
+                    pass
+
+            threading.Thread(target=work, daemon=True).start()
 
     def _on_session_message(self, text: str, kind: str, ms: int) -> None:
         if "Groq" in text and kind in ("warn", "error") and self.session:
@@ -1653,9 +1751,49 @@ class MainWindow(QWidget):
             self.banner.show_message(text, kind, ms)
 
     def _restart_groq(self) -> None:
-        if self.session:
-            self.session.stt.restart_groq()
-            self.banner.show_message("Groq перезапущен: следующая фраза снова пойдёт в Groq.", "ok", 3000)
+        """«Перезапустить Groq»: a fresh connection, then a check of the key (it costs no audio limit)."""
+        if not self.session:
+            return
+        self.session.stt.restart_groq()
+        s = self.settings
+        key, model = s.groq_api_key, s.groq_model
+        self.banner.show_message("Groq перезапущен, проверяю связь и ключ…", "info", 0, log=False)
+
+        def work():
+            from recapybara.audio.groq_stt import GroqClient, GroqError
+            try:
+                text = GroqClient(key, model).check()
+                ok = "недоступна" not in text
+            except GroqError as e:
+                ok, text = False, str(e)
+            try:
+                self._verified.emit("groq", ok, text)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_verified(self, what: str, ok: bool, detail: str) -> None:
+        """The check after a restart: «works again» (the restart button is already gone) or «still not working»
+        with a fresh restart button."""
+        if not self.session:
+            return
+        if what == "groq":
+            if ok:
+                self.banner.show_message("Groq снова работает: ключ принят, следующая фраза пойдёт в Groq.", "ok", 5000)
+            else:
+                self.banner.show_message(f"После перезапуска Groq всё ещё не работает: {detail}", "error", 15000,
+                                         action=("Перезапустить Groq ещё раз", self._restart_groq))
+            return
+        if self._verifying != "check" or what != self.settings.llm_provider:
+            return
+        self._verifying = ""
+        ai = self._ai()
+        if ok:
+            self.banner.show_message(f"{ai} снова работает: {detail}.", "ok", 5000)
+        else:
+            self.banner.show_message(f"После перезапуска {ai} всё ещё не работает: {detail}", "error", 15000,
+                                     action=(f"Перезапустить {ai} ещё раз", lambda: self._restart_assistant(False)))
 
     def _on_cancelled(self) -> None:
         if self._active_entry:
@@ -1713,6 +1851,9 @@ class MainWindow(QWidget):
         label = {"done": f"{e['title']} · {e['time']} · {e['seconds']:.1f} с",
                  "error": f"{e['title']} · ошибка", "cancelled": f"{e['title']} · остановлено"}[status]
         color = {"done": theme.OK, "error": theme.ERROR, "cancelled": theme.WARN}[status]
+        if e.get("forgot"):
+            label += f" · {self._ai()} его забыл"
+            color = theme.FAINT
         self.page.set_state(label, color)
 
     def _history_step(self, step: int) -> None:
@@ -1750,26 +1891,121 @@ class MainWindow(QWidget):
         if self.session:
             self.stop_answer()
             self._forget_before = len(self.history)
+            for e in self.history:
+                e["forgot"] = True
+            if 0 <= self.view_index < len(self.history):
+                self._render_entry(self.history[self.view_index])
             self.claude.restart()
             self._refresh_shots()
             self.banner.show_message(f"Новый диалог: {self._ai()} забыл прошлые вопросы. Материалы и скрины остаются.",
                                      "info", 5000)
 
+    # ================= «Тест моделей» =================
+    def run_model_test(self) -> None:
+        page = self.settings_page
+        jobs = []
+        for m, name in CLAUDE_MODELS.items():
+            jobs.append((f"claude:{m}", "Claude · подписка Claude Code", name, m,
+                         lambda m=m: model_test.test_claude(m)))
+        gkey = page.gemini_key.text().strip()
+        if gkey:
+            kname = page._keys[page._key_i][0] or "ключ"
+            for mid, name in page._gemini_models:
+                jobs.append((f"gemini:{mid}", f"Gemini · ключ «{kname}»", name or mid, mid,
+                             lambda mid=mid: model_test.test_gemini(gkey, mid)))
+        keys, active, _auto = page.groq_ring.result()
+        rkey = keys[active][1] if keys else ""
+        if rkey:
+            for mid, name in GROQ_MODELS.items():
+                jobs.append((f"groq:{mid}", "Groq · распознавание речи", f"Whisper {name}", mid,
+                             lambda mid=mid: model_test.test_groq(rkey, mid)))
+        card = ModelTestCard(jobs)
+        self._model_test = {"card": card, "gemini_key": gkey, "groq_key": rkey,
+                            "hidden": set(page._claude_hidden), "gone": set()}
+        card.result.connect(self._on_model_result)
+        card.all_done.connect(self._on_model_test_done)
+        card.closed.connect(self.overlay.dismiss)
+        self.overlay.open(card)
+        card.start()
+
+    def _on_model_result(self, jid: str, r: dict) -> None:
+        t = getattr(self, "_model_test", None)
+        if not t:
+            return
+        prov, mid = jid.split(":", 1)
+        if prov == "claude":
+            if r.get("limits"):
+                self.usage.set_limits(r["limits"])
+            if r["ok"]:
+                t["hidden"].discard(mid)
+            elif r["kind"] == "missing" and mid != (self.settings_page.claude_model.value() or self.settings.claude_model):
+                t["hidden"].add(mid)
+                t["card"].mark_removed(jid)
+        elif prov == "gemini":
+            kid = key_id(t["gemini_key"])
+            if r["ok"]:
+                self._usage_for(kid).record({"kind": "ok", "model": mid, "version": r.get("model_id", ""),
+                                             "tokens": r.get("tokens", 0), "key": kid})
+            elif r["kind"] == "missing":
+                t["gone"].add(mid)
+                t["card"].mark_removed(jid)
+        elif prov == "groq" and r["ok"]:
+            kid = key_id(t["groq_key"])
+            self._groq_usage_for(kid).record({"kind": "ok", "audio": 1.0, "billed": 10.0, "model": mid,
+                                              "headers": r.get("headers") or {}, "key": kid})
+        self._refresh_usage()
+
+    def _on_model_test_done(self, results: dict) -> None:
+        t = getattr(self, "_model_test", None)
+        if not t:
+            return
+        page, s = self.settings_page, self.settings
+        page._claude_hidden = sorted(t["hidden"])
+        page.claude_model.set_hidden(page._claude_hidden)
+        s.claude_hidden = list(page._claude_hidden)
+        if t["gone"]:
+            current = page.gemini_model.currentData() or s.gemini_model
+            page._gemini_models = [m for m in page._gemini_models if m[0] not in t["gone"]]
+            s.gemini_models = [m for m in s.gemini_models if m[0] not in t["gone"]]
+            if current in t["gone"]:  # the chosen model is broken: the fastest working one takes its place
+                ok = [(r["seconds"], j.split(":", 1)[1]) for j, r in results.items()
+                      if j.startswith("gemini:") and r["ok"]]
+                if ok:
+                    current = min(ok)[1]
+                    s.gemini_model = current
+            page._fill_gemini_models(page._gemini_models, current)
+            page._fill_formula_models(page.formula_gemini.currentData() or "")
+        s.save()
+
     # ================= export to PDF =================
+    def _answers_for_export(self) -> list[tuple[int, dict]]:
+        """Every answer of the session, cleared ones first (they were before), numbered in order; each a copy with
+        old = "" | "forgot" | "cleared". Only finished answers with some text."""
+        out = []
+        cleared = {id(e) for e in self._cleared_answers}  # by identity: two answers may have the same text
+        for e in self._cleared_answers + self.history:
+            old = "cleared" if id(e) in cleared else ("forgot" if e.get("forgot") else "")
+            out.append(dict(e, old=old, _src=e))
+        return [(i + 1, e) for i, e in enumerate(out)
+                if e["status"] in ("done", "error", "cancelled") and (e["md"] or e["error"])]
+
     def export_answers(self) -> None:
         if getattr(self, "_exporter", None):
             self.banner.show_message("Экспорт уже идёт…", "info", 2500, log=False)
             return
-        ready = [(i + 1, e) for i, e in enumerate(self.history)
-                 if e["status"] in ("done", "error", "cancelled") and (e["md"] or e["error"])]
+        ready = self._answers_for_export()
         if not ready:
-            self.banner.show_message(f"Пока нечего экспортировать: сначала спросите {self._ai()}.", "info", 4000)
+            self.banner.show_message(f"Пока нечего экспортировать: сначала спросите {self._ai()}. "
+                                     "Транскрипт сохраняется своей кнопкой в карточке «Транскрипт».", "info", 5000)
             return
         current = self.history[self.view_index] if 0 <= self.view_index < len(self.history) else None
-        pos = next((k for k, (_n, e) in enumerate(ready) if e is current), len(ready) - 1)
+        pos = next((k for k, (_n, e) in enumerate(ready) if e["_src"] is current), len(ready) - 1)
         started = getattr(self, "_session_started", datetime.now())
         name = self._export_folder or f"Сессия {started:%Y-%m-%d %H-%M}"
-        dlg = ExportDialog(len(ready), pos, Path(self.settings.export_dir) / name, self.settings.export_open)
+        lines = self.session.transcript_counts() if self.session else (0, 0)
+        fresh = sum(1 for _n, e in ready if not e["old"])
+        dlg = ExportDialog(Path(self.settings.export_dir) / name, self.settings.export_open, self.settings.export_last,
+                           answers=(fresh, len(ready)), current=ready[pos][0], lines=lines)
         dlg.rejected.connect(self.overlay.cancel)
 
         def go():
@@ -1780,27 +2016,76 @@ class MainWindow(QWidget):
         dlg.accepted.connect(go)
         self.overlay.open(dlg)
 
-    def _run_export(self, c: dict, ready: list, pos: int, started) -> None:
+    def _remember_export(self, c: dict) -> Path:
         folder: Path = c["folder"]
         self.settings.export_dir = str(folder.parent)
         self.settings.export_open = c["open_after"]
+        self.settings.export_last = dict(self.settings.export_last, **c["last"])
         self.settings.save()
         self._export_folder = folder.name
-        chosen = ready if c["all"] else [ready[pos]]
+        return folder
+
+    def _run_export(self, c: dict, ready: list, pos: int, started) -> None:
+        folder = self._remember_export(c)
+        if c["all"]:
+            chosen = ready if c["forgotten"] else [(n, e) for n, e in ready if not e["old"]]
+            chosen = chosen or [ready[pos]]
+        else:
+            chosen = [ready[pos]]
         session = f"{started:%d.%m.%Y %H:%M}"
+        rows = self.session.transcript_rows(c["forgotten"]) if self.session and c.get("transcript") else None
+        just = self.settings.answer_justify
         if c["many"]:
-            jobs = [(self._unique(folder / exporter.entry_file_name(n, e)), exporter.document([(n, e)], session, False, self.settings.answer_justify))
+            jobs = [(self._unique(folder / exporter.entry_file_name(n, e)), exporter.document([(n, e)], session, False, just))
                     for n, e in chosen]
+            if rows:  # one PDF per answer: the transcript goes as its own file
+                jobs.append((self._unique(folder / f"Транскрипт · {datetime.now():%H-%M}.pdf"),
+                             exporter.transcript_document(rows, session)))
         elif len(chosen) == 1:
             n, e = chosen[0]
-            jobs = [(self._unique(folder / exporter.entry_file_name(n, e)), exporter.document(chosen, session, False, self.settings.answer_justify))]
+            fname = exporter.entry_file_name(n, e)
+            if rows:
+                fname = fname[:-4] + " · с транскриптом.pdf"
+            jobs = [(self._unique(folder / fname), exporter.document(chosen, session, False, just, rows))]
         else:
-            fname = f"Все ответы · {len(chosen)} шт · {datetime.now():%H-%M}.pdf"
-            jobs = [(self._unique(folder / fname), exporter.document(chosen, session, c["page_breaks"], self.settings.answer_justify))]
+            fname = f"Все ответы · {len(chosen)} шт{' · с транскриптом' if rows else ''} · {datetime.now():%H-%M}.pdf"
+            jobs = [(self._unique(folder / fname), exporter.document(chosen, session, c["page_breaks"], just, rows))]
+        self._start_export(jobs, folder, c["open_after"])
+
+    def export_transcript(self) -> None:
+        """The transcript card's own export button: the whole transcript as a PDF."""
+        if getattr(self, "_exporter", None):
+            self.banner.show_message("Экспорт уже идёт…", "info", 2500, log=False)
+            return
+        counts = self.session.transcript_counts() if self.session else (0, 0)
+        if not counts[1]:
+            self.banner.show_message("Транскрипт пока пуст: экспортировать нечего.", "info", 3500)
+            return
+        started = getattr(self, "_session_started", datetime.now())
+        name = self._export_folder or f"Сессия {started:%Y-%m-%d %H-%M}"
+        dlg = ExportDialog(Path(self.settings.export_dir) / name, self.settings.export_open, self.settings.export_last,
+                           lines=counts, transcript_only=True)
+        dlg.rejected.connect(self.overlay.cancel)
+
+        def go():
+            c = dlg.choice()
+            self.overlay.dismiss()
+            folder = self._remember_export(c)
+            if not self.session:
+                return
+            rows = self.session.transcript_rows(c["forgotten"])  # with what was said meanwhile
+            job = (self._unique(folder / f"Транскрипт · {datetime.now():%H-%M}.pdf"),
+                   exporter.transcript_document(rows, f"{started:%d.%m.%Y %H:%M}"))
+            self._start_export([job], folder, c["open_after"])
+
+        dlg.accepted.connect(go)
+        self.overlay.open(dlg)
+
+    def _start_export(self, jobs: list, folder: Path, open_after: bool) -> None:
         self._exporter = exporter.PdfExporter(self)
         self._exporter.progress.connect(lambda i, t: self.banner.show_message(
             f"Сохраняю PDF {i} из {t}…" if t > 1 else "Сохраняю PDF…", "info", 0, log=False))
-        self._exporter.finished.connect(lambda paths: self._export_done(paths, folder, c["open_after"]))
+        self._exporter.finished.connect(lambda paths: self._export_done(paths, folder, open_after))
         self._exporter.failed.connect(self._export_failed)
         self._exporter.run(jobs)
 

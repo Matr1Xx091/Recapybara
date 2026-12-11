@@ -22,3 +22,7 @@ class TranscriptView(WebPanel):
 
     def clear_all(self) -> None:
         self.call("clearAll")
+
+    def mark_forgotten(self, text: str) -> None:
+        """Lines so far turn dim, with a divider: the assistant no longer knows them."""
+        self.call("markForgotten", text)

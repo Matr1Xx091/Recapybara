@@ -15,7 +15,7 @@ from recapybara.core.settings import (ANSWER_LANGUAGES, CLAUDE_MODELS, DOCK_POSI
                                       GEMINI_TIER_INFO, GEMINI_TIERS, GROQ_MODELS, LANGUAGES, LLM_PROVIDERS,
                                       STT_MODES, WHISPER_MODELS, WINDOW_MODES, Settings)
 from recapybara.core.questions import AUTO_SOURCES
-from recapybara.ui import theme
+from recapybara.ui import icons, theme
 from recapybara.ui.controls import Card, HintLabel, Segmented, StatusDot, SwitchRow, tool_button
 from recapybara.ui.devices import DevicePanel
 from recapybara.ui.key_ring import KeyRing
@@ -96,6 +96,7 @@ class SettingsPage(QScrollArea):
     _groq_status = Signal(bool, str)
     _gemini_status = Signal(bool, str, list)
     window_pref = Signal(str, bool)  # applied right away: hide_taskbar / plain_cursor
+    test_models = Signal()  # «Тест моделей»: the window runs it in its overlay
 
     def __init__(self, settings: Settings, before_refresh=None, parent=None):
         super().__init__(parent)
@@ -146,6 +147,8 @@ class SettingsPage(QScrollArea):
         fc = _form()
         self.claude_model = Segmented(CLAUDE_MODELS)
         self.claude_model.set_value(s.claude_model)
+        self.claude_model.set_hidden(s.claude_hidden)
+        self._claude_hidden = list(s.claude_hidden)
         fc.addRow(_label("Модель"), self.claude_model)
         cb.addLayout(fc)
         claude.body.addWidget(self.claude_box)
@@ -241,6 +244,19 @@ class SettingsPage(QScrollArea):
         f.addRow(_label("Скорость"), self.effort)
         f.addRow("", self.effort_hint)
         claude.body.addLayout(f)
+        # one real request to every model: who answers, how fast, at what cost; broken ones leave the lists
+        self.test_btn = QPushButton(" Тест моделей")
+        self.test_btn.setIcon(icons.icon("layers", theme.ACCENT, 16))
+        self.test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.test_btn.setToolTip("Всем моделям Claude, Gemini и Groq сразу уходит короткий настоящий запрос")
+        self.test_btn.clicked.connect(self.test_models)
+        test_hint = HintLabel("Настоящий запрос каждой модели: время ответа, сам ответ и расход. "
+                              "Неработающие модели уберутся из списков.")
+        tr = QHBoxLayout()
+        tr.setSpacing(10)
+        tr.addWidget(self.test_btn, 0, Qt.AlignmentFlag.AlignTop)
+        tr.addWidget(test_hint, 1)
+        claude.body.addLayout(tr)
 
         # answers: what the assistant answers, how and when
         answers = Card("Ответы", icon_name="send")
@@ -812,6 +828,7 @@ class SettingsPage(QScrollArea):
         s.materials_selected = self.materials.selected()
         s.materials_recent = self.materials.recent()
         s.claude_model = self.claude_model.value() or s.claude_model
+        s.claude_hidden = [m for m in self._claude_hidden if m != s.claude_model]
         s.llm_provider = self.provider.value() or s.llm_provider
         self._keys[self._key_i][1] = self.gemini_key.text().strip()
         self._keys_to(s)
@@ -862,6 +879,8 @@ class SettingsPage(QScrollArea):
         mp._selected = set(s.materials_selected)
         mp.refresh()
         self.claude_model.set_value(s.claude_model)
+        self._claude_hidden = list(s.claude_hidden)
+        self.claude_model.set_hidden(s.claude_hidden)
         self.provider.set_value(s.llm_provider)
         self._keys = [list(k) for k in s.gemini_keys] or [["Основной", s.gemini_api_key]]
         self._key_i = min(s.gemini_key_active, len(self._keys) - 1)
