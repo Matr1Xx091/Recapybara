@@ -66,6 +66,15 @@ class Segmenter:
             self._pending = np.zeros(0, dtype=np.float32)
             self._clear()
 
+    def flush(self) -> None:
+        """The sound goes elsewhere now: the phrase being spoken is recognised as it is, not thrown away."""
+        with self._lock:
+            self._pending = np.zeros(0, dtype=np.float32)
+            if self.triggered:
+                self._finish(self.frames)
+            else:
+                self._clear()
+
     def set_chunking(self, soft_ms: int, max_ms: int) -> None:
         """Shorter phrases for the cloud: cut at the first short pause after soft_ms, always by max_ms.
         soft_ms = 0 restores the default (pauses of silence_ms, up to the default maximum)."""

@@ -2,13 +2,14 @@
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from recapybara.audio.capture import LOOPBACK, MIC, AudioCapture
 from recapybara.claude.formulas import MathFormatter
 from recapybara.core.settings import GROQ_CHUNK_MS, Settings
 from recapybara.audio.stt import SttEngine
 from recapybara.audio.vad import Segmenter
+from recapybara.audio.gemini_live import _NULL, GeminiLive
 
 SOURCE_OF = {LOOPBACK: "them", MIC: "me"}
 LABELS = {"them": "Они", "me": "Я"}
@@ -27,6 +28,7 @@ class Session(QObject):
     merged = Signal(int, int)                # id, merged into id (a formula split by a pause)
     groq_event = Signal(object)              # Groq spending / limit, see SttEngine.groq_event
     groq_key_switched = Signal(int, str)     # another Groq key took over (index, limit | auth)
+    live_key_switched = Signal(int, str)     # Gemini Live: another AI Studio key took over (index, limit | auth)
 
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
@@ -41,17 +43,30 @@ class Session(QObject):
         self.partials: dict[str, tuple[datetime, str]] = {}
         self.started = datetime.now()
         self._file = None
+        # recognition by priority (settings.stt_chain): Gemini Live takes the stream itself, Groq and the PC work
+        # through SttEngine; the first one that works right now gets the speech, the others stand by
+        self.base_chain = settings.stt_chain()  # the order from the settings
+        self.pinned = ""                        # chosen by hand in the session window: goes first while pinned
+        self.chain = list(self.base_chain)      # what works now: the pinned one, then the order
+        self.live_wanted = "gemini" in self.chain
+        self.live: GeminiLive | None = None
         self.stt = SttEngine(settings.whisper_model, settings.languages, math=settings.math_speech,
-                             mode=settings.stt_mode, groq_key=settings.groq_api_key,
-                             groq_model=settings.groq_model, parent=self)
+                             groq_key=settings.groq_api_key, groq_model=settings.groq_model, parent=self)
+        self._engine_none = False
+        self.stt.mode = self._apply_chain(settings.groq_api_key)
+        self._stt_label = ("", False)
+        self._label_shown = None
+        self._live_usable = None
+        self._live_timer = QTimer(self, interval=1000)
+        self._live_timer.timeout.connect(self._check_live)
         self.stt.terms = settings.stt_terms
         self.formatter = MathFormatter(self)
         self.formatter.formatted.connect(self._on_formatted)
         self.formatter.merged.connect(self._on_merged)
         self.formatter.prev_provider = self._prev_for
         self.formatter.problem.connect(lambda t: self.message.emit(t, "warn", 12000))
-        self.stt.status.connect(lambda t: self.stt_state.emit(t, True))
-        self.stt.ready.connect(lambda t: self.stt_state.emit(t, False))
+        self.stt.status.connect(lambda t: self._on_stt_label(t, True))
+        self.stt.ready.connect(lambda t: self._on_stt_label(t, False))
         self.stt.warning.connect(lambda t: self.message.emit(t, "warn", 12000))
         self.stt.failed.connect(self._on_stt_failed)
         self.stt.result.connect(self._on_result)
@@ -64,6 +79,8 @@ class Session(QObject):
 
     def start(self) -> None:
         self.stt.start()
+        if self.live_wanted:
+            self._ensure_live()
         self.start_captures()
         if self.settings.math_formulas:
             self.formatter.start()
@@ -71,6 +88,10 @@ class Session(QObject):
     def stop(self) -> None:
         self.stop_captures()
         self.formatter.stop()
+        self._live_timer.stop()
+        if self.live:
+            self.live.stop()
+            self.live = None
         self.stt.stop()
         if self._file:
             path = Path(self._file.name)
@@ -95,7 +116,7 @@ class Session(QObject):
                             on_final=lambda sid, a, t, s_=src: self.stt.submit_final(s_, sid, a, t))
             self.segmenters[kind] = seg
             self._chunk(seg)
-            cap = AudioCapture(kind, device, sink=seg, parent=self)
+            cap = AudioCapture(kind, device, sink=_Router(self, src, seg), parent=self)
             cap.paused = self.paused or self.muted[kind]
             cap.level.connect(lambda v, k=kind: self.level.emit(k, v))
             cap.opened.connect(lambda name, k=kind: self.source_state.emit(k, self._state_of(k), name))
@@ -148,12 +169,167 @@ class Session(QObject):
 
     def set_languages(self, languages: list[str]) -> None:
         self.stt.set_languages(languages)
+        if self.live:
+            self.live.set_languages(languages, self.stt.terms)
 
-    def set_stt_mode(self, mode: str, key: str, model: str) -> None:
+    def _apply_chain(self, key: str) -> str:
+        """Sets up SttEngine for the Groq / PC part of the chain; returns its mode (auto | groq | local)."""
+        chain = self.chain
+        rest = [e for e in chain if e != "gemini"]
+        usable = [e for e in rest if e != "groq" or key.strip()]
+        self.stt.groq_allowed = "groq" in chain
+        # the PC model is loaded in advance only if the PC comes before Gemini Live (or there is no Gemini)
+        self.stt.standby = self.live_wanted and ("local" not in chain or chain.index("gemini") < chain.index("local"))
+        self._engine_none = False
+        if not usable:
+            if rest == ["groq"] and not self.live_wanted:
+                return "groq"  # only Groq and no key: SttEngine says so
+            self._engine_none = True  # only Gemini Live: nothing stands by for its pauses
+            self.stt.standby = True
+            return "local"
+        if usable[0] == "groq":
+            return "auto" if "local" in usable else "groq"
+        return "local"
+
+    def set_stt_chain(self, chain: list[str], key: str, model: str) -> None:
+        self.base_chain = list(chain)
+        self._rebuild_chain(key, model)
+
+    def set_pinned(self, engine: str) -> None:
+        """A way picked by hand in the session window: the sound goes there while it works (if it cannot, the order
+        takes over until it can); "" — back to the order."""
+        self.pinned = engine
+        self._rebuild_chain(self.stt.groq_key, self.stt.groq_model)
+
+    def _rebuild_chain(self, key: str, model: str) -> None:
+        p = self.pinned
+        self.chain = ([p] + [e for e in self.base_chain if e != p]) if p else list(self.base_chain)
+        self.live_wanted = "gemini" in self.chain
+        mode = self._apply_chain(key)
         self.stt.set_groq(mode, key, model)
+        if self.live_wanted:
+            self._ensure_live()
+        elif self.live:
+            self.live.stop()
+            self.live = None
+            self._live_timer.stop()
+            for src in list(self.partials):
+                self._drop_partial(src)
+        self._emit_label()
+
+    # ---------- Gemini Live ----------
+    def _ensure_live(self) -> None:
+        s = self.settings
+        if self.live is None:
+            self.live = GeminiLive(s.gemini_keys, s.gemini_key_active, s.gemini_auto_key, s.languages, s.stt_terms,
+                                   self, chunk=s.live_chunk)
+            for src in ("them", "me"):
+                self.live.stream(src)
+            self.live.result.connect(self._on_result)
+            self.live.state.connect(lambda *_: self._emit_label())
+            self.live.problem.connect(self._on_live_problem)
+            self.live.key_switched.connect(self.live_key_switched)
+            self.live.recovered.connect(
+                lambda: self.message.emit("Gemini Live снова распознаёт речь.", "ok", 5000))
+        else:
+            self.live.set_keys(s.gemini_keys, s.gemini_key_active, s.gemini_auto_key)
+        self._live_usable = None
+        self._live_timer.start()
+        self._emit_label()
+
+    def set_live_keys(self, keys: list, active: int, auto: bool) -> None:
+        if self.live:
+            self.live.set_keys(keys, active, auto)
+            self._emit_label()
+
+    def restart_live(self) -> None:
+        if self.live:
+            self.live.restart()
+            self._emit_label()
+
+    def _fallback_name(self) -> str:
+        """Who recognises while Gemini Live is down ("" — nobody: it is the only way switched on)."""
+        for e in self.chain:
+            if e == "groq" and self.stt.groq_key:
+                return "Groq"
+            if e == "local":
+                return "Whisper на ПК"
+        return ""
+
+    def _on_live_problem(self, kind: str, text: str) -> None:
+        fallback = self._fallback_name()
+        if not fallback:
+            if kind in ("auth", "model"):
+                self.message.emit(f"Gemini Live: {text} Других способов распознавания не включено: речь не "
+                                  "распознаётся.", "error", 0)
+            else:
+                wait = "минуту" if kind == "limit" else "20 с"
+                self.message.emit(f"{text}. Других способов не включено: речь не распознаётся, через {wait} "
+                                  "Gemini Live попробую снова.", "warn", 12000)
+        elif kind in ("auth", "model"):
+            self.message.emit(f"Gemini Live: {text} Пока распознаёт {fallback}.", "error", 0)
+        elif kind == "limit":
+            self.message.emit(f"{text}. Минуту распознаёт {fallback}, потом снова Gemini Live.", "warn", 12000)
+        else:
+            self.message.emit(f"{text}. Распознаёт {fallback}, Gemini Live попробую снова через 20 с.", "warn", 12000)
+        self._emit_label()
+
+    def _check_live(self) -> None:
+        """A pause of Gemini ends by time: show it in the status as soon as it is over."""
+        usable = self.live.usable() if self.live else None
+        if usable != self._live_usable:
+            self._live_usable = usable
+            if self.live:
+                self.live.refresh_label()
+        self._emit_label()  # also a Groq pause that ended: the chain may hand the speech back
+
+    def route(self) -> str:
+        """Where the sound goes now: live (Gemini Live) | engine (Groq / the PC) | drop (nothing works)."""
+        live_ok = self.live_wanted and self.live is not None and self.live.usable()
+        for e in self.chain:
+            if e == "gemini":
+                if live_ok:
+                    return "live"
+            elif e == "groq":
+                if self.stt._groq_usable():
+                    return "engine"
+            elif e == "local":
+                if self.stt.model is not None or not live_ok:
+                    return "engine"  # the PC is always there (while its model loads, Gemini below may bridge)
+        return "drop" if self.live_wanted and self._engine_none else "engine"
+
+    def live_active(self) -> bool:
+        return self.route() == "live"
+
+    def _on_stt_label(self, text: str, busy: bool) -> None:
+        self._stt_label = (text, busy)
+        self._emit_label()
+
+    def _emit_label(self) -> None:
+        route = self.route()
+        live = self.live if self.live_wanted else None
+        if route in ("live", "drop") and live is not None:
+            text, busy = live.label()
+            busy = busy or route == "drop"
+        else:
+            text, busy = self._stt_label
+            if live is not None and not live.usable():
+                live_text, _ = live.label()
+                text, busy = (f"{text} ({live_text})", busy) if text and "недоступно" not in text \
+                    else (live_text, True)
+        if text and self.pinned:
+            text += " · вручную"
+        if text and (text, busy) != self._label_shown:
+            self._label_shown = (text, busy)
+            self.stt_state.emit(text, busy)
 
     def set_local_model(self, name: str) -> None:
         self.stt.set_local_model(name)
+
+    def set_live_chunking(self, preset: str) -> None:
+        self.settings.live_chunk = preset
+        if self.live:
+            self.live.set_chunking(preset)
 
     def set_chunking(self, preset: str) -> None:
         self.settings.groq_chunk = preset
@@ -174,6 +350,8 @@ class Session(QObject):
     def set_math(self, speech: bool, formulas: bool, terms: str = "") -> None:
         self.stt.math = speech
         self.stt.terms = terms
+        if self.live:
+            self.live.set_languages(self.settings.languages, terms)
         if formulas and not self.formatter.enabled:
             self.formatter.start()
         elif not formulas and self.formatter.enabled:
@@ -313,3 +491,37 @@ class Session(QObject):
         """(phrases the assistant knows, all phrases including forgotten and cleared ones)."""
         live = self._live()
         return sum(1 for u in live if not u.get("forgot")), len(live) + len(self.cleared)
+
+
+class _Router:
+    """The sink of one capture: the sound goes to Gemini Live while it works, else to the phrase segmenter (Groq or
+    the PC). Switching resets the side that stops getting sound, so no phrase is cut in two."""
+
+    def __init__(self, session: Session, src: str, seg: Segmenter):
+        self.session, self.src, self.seg = session, src, seg
+        self.on_live = "engine"  # where the sound went last: live | engine | drop
+
+    def _target(self):
+        live = self.session.live
+        route = self.session.route()
+        if route == "live" and live is None:
+            route = "engine"
+        if route != self.on_live:
+            if self.on_live == "engine":
+                self.seg.flush()  # the phrase being spoken is still recognised
+            elif self.on_live == "live" and live is not None:
+                live.stream(self.src).finish()  # the phrase being spoken still becomes a line
+            self.on_live = route
+        return live.stream(self.src) if route == "live" else self.seg if route == "engine" else _NULL
+
+    def feed(self, samples) -> None:
+        self._target().feed(samples)
+
+    def idle(self, ms: int) -> None:
+        self._target().idle(ms)
+
+    def reset(self) -> None:
+        self.seg.reset()
+        live = self.session.live
+        if live is not None:
+            live.stream(self.src).reset()

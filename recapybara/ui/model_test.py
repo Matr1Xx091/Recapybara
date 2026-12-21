@@ -71,7 +71,7 @@ class _Row(QFrame):
             if r.get("audio"):  # Whisper on a second of silence: whatever it «heard» is fine, it answered
                 text = f"секунда тишины → «{text}»"
             self.answer.setText(f"<span style='color:{theme.TEXT}'>{_esc(text)}</span>"
-                                + ("" if r.get("audio") else f" &nbsp;{mark}"))
+                                + ("" if r.get("audio") or r.get("live") else f" &nbsp;{mark}"))
         else:
             tag = KIND_TEXT.get(r["kind"], "ошибка")
             extra = " · убрана из списка" if removed else ""
@@ -109,8 +109,9 @@ class ModelTestCard(QWidget):
 
         title = QLabel("Тест моделей")
         title.setObjectName("h1")
-        sub = QLabel(f"Каждой модели сейчас уходит настоящий запрос «{model_test.PROMPT}». "
-                     "Видно, кто отвечает, за сколько и что это стоит. Недоступные модели уберутся из списков.")
+        sub = QLabel(f"Каждой модели сейчас уходит настоящий запрос «{model_test.PROMPT}», моделям распознавания — "
+                     "секунда тишины. Видно, кто отвечает, за сколько и что это стоит. Недоступные модели уберутся "
+                     "из списков.")
         sub.setObjectName("muted")
         sub.setWordWrap(True)
 

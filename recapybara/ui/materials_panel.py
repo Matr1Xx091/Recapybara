@@ -5,15 +5,22 @@ from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSizePolicy,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from recapybara.core import materials
 from recapybara.core.settings import MAX_RECENT_FOLDERS
 from recapybara.ui import icons, theme
 from recapybara.ui.controls import tool_button
+from recapybara.ui.lectures_panel import LecturesPanel
 
 ROLE_REL = Qt.ItemDataRole.UserRole
+
+
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    return few if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else many
 
 
 class DropHint(QLabel):
@@ -46,7 +53,8 @@ class MaterialsPanel(QWidget):
     changed = Signal()
     _info = Signal(int, list)
 
-    def __init__(self, folder: str, selected: list[str], recent: list[str] | None = None, parent=None):
+    def __init__(self, folder: str, selected: list[str], recent: list[str] | None = None,
+                 lectures_dir: str = "", lectures: list[str] | None = None, parent=None):
         super().__init__(parent)
         self.folder = Path(folder)
         self._recent = [str(self.folder)] + [p for p in (recent or []) if Path(p) != self.folder]
@@ -94,6 +102,12 @@ class MaterialsPanel(QWidget):
         self.empty = DropHint("Папка пуста. Перетащите сюда PDF, Word, PowerPoint, текст или картинки "
                               "или нажмите «+».")
 
+        self.lectures = LecturesPanel(lectures_dir, lectures or [])
+        self.lectures.changed.connect(self._on_lectures)
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background: {theme.BORDER}; border: none;")
+
         self.summary = QLabel()
         self.summary.setObjectName("muted")
         self.summary.setWordWrap(True)
@@ -104,6 +118,10 @@ class MaterialsPanel(QWidget):
         lay.addLayout(top)
         lay.addWidget(self.tree)
         lay.addWidget(self.empty)
+        lay.addSpacing(4)
+        lay.addWidget(sep)
+        lay.addSpacing(4)
+        lay.addWidget(self.lectures)
         lay.addWidget(self.summary)
 
         self.watcher = QFileSystemWatcher(self)
@@ -235,18 +253,28 @@ class MaterialsPanel(QWidget):
         if gen == self._gen:
             self._update_summary()
 
+    def _on_lectures(self) -> None:
+        self._update_summary()
+        self.changed.emit()
+
     def _update_summary(self) -> None:
         rels = self.selected()
+        lecs = self.lectures.selected_lectures()
         total_files = len(materials.scan(self.folder))
-        if not rels:
+        if not rels and not lecs:
             self.summary.setText(f"Ничего не выбрано · файлов в папке: {total_files}. "
-                                 "Отметьте файлы, и ассистент изучит их в начале сессии.")
+                                 "Отметьте файлы или прошлые лекции, и ассистент изучит их в начале сессии.")
             self.summary.setObjectName("muted")
         else:
             known = [self._infos[r] for r in rels if r in self._infos]
-            tokens = materials.total_tokens(known)
+            tokens = materials.total_tokens(known) + sum(l.tokens for l in lecs)
             pending = len(rels) - len(known)
-            text = f"Выбрано {len(rels)} из {total_files} · {materials.format_tokens(tokens)}"
+            parts = []
+            if rels:
+                parts.append(f"{len(rels)} из {total_files} " + _plural(total_files, "файла", "файлов", "файлов"))
+            if lecs:
+                parts.append(f"{len(lecs)} " + _plural(len(lecs), "лекция", "лекции", "лекций"))
+            text = f"Выбрано {' и '.join(parts)} · {materials.format_tokens(tokens)}"
             if pending:
                 text += " · считаю…"
             errors = [m.rel for m in known if m.kind == "error"]

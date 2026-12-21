@@ -5,7 +5,7 @@ from pathlib import Path
 
 from recapybara.core.paths import app_root
 
-APP_NAME = "Recapybara 2.2"
+APP_NAME = "Recapybara 2.3"
 MAX_RECENT_FOLDERS = 6
 
 DEFAULT_HOTKEYS = {
@@ -17,13 +17,17 @@ DEFAULT_HOTKEYS = {
     "toggle": "Ctrl+0",
 }
 
-STT_MODES = {"auto": "Groq → ПК", "groq": "Только Groq", "local": "Только ПК"}
+STT_MODES = {"auto": "Groq → ПК", "groq": "Только Groq", "local": "Только ПК", "gemini": "Gemini Live"}  # up to 2.2
+STT_ENGINES = ("gemini", "groq", "local")  # ways to recognise speech; the user orders them and switches them off
 GROQ_MODELS = {"whisper-large-v3": "large-v3", "whisper-large-v3-turbo": "large-v3-turbo"}
 # how often phrases go to Groq: (cut at a short pause after, always cut after) in ms
 GROQ_CHUNKS = {"short": "Чаще", "balanced": "Баланс", "long": "Реже"}
 GROQ_CHUNK_MS = {"short": (2500, 6000), "balanced": (4000, 8000), "long": (7000, 15000)}
 WHISPER_MODELS = {"tiny": "tiny", "base": "base", "small": "small", "medium": "medium", "large-v3-turbo": "turbo"}
-LLM_PROVIDERS = {"claude": "Claude Code", "gemini": "Gemini API"}
+LLM_PROVIDERS = {"claude": "Claude Code", "gemini": "Gemini API", "chatgpt": "ChatGPT"}
+# ChatGPT models offered before the first check of Codex (the real list comes from the account)
+CHATGPT_MODELS_DEFAULT = [["gpt-6-luna", "GPT-6-Luna"], ["gpt-6.1-terra", "GPT-6.1 Terra"],
+                          ["gpt-6.2-sol", "GPT-6.2-Sol"], ["gpt-6.3-astra", "GPT-6.3-Astra"]]
 CLAUDE_MODELS = {"haiku": "Haiku", "sonnet": "Sonnet", "opus": "Opus"}  # from the lightest to the strongest
 GEMINI_TIERS = {"auto": "Авто", "free": "Free", "tier1": "Tier 1", "tier2": "Tier 2", "tier3": "Tier 3"}
 GEMINI_TIER_INFO = {
@@ -122,7 +126,10 @@ class Settings:
     mic_enabled: bool = True
     mic_device: str = ""
     whisper_model: str = "small"
-    stt_mode: str = "auto"  # auto: Groq while its free limit lasts, then the PC; groq; local
+    stt_mode: str = "auto"  # up to 2.2 (auto | groq | local | gemini): only read once to fill stt_order / stt_off
+    # recognition by priority: the first engine that works right now takes the speech, the next ones stand by
+    stt_order: list = field(default_factory=lambda: ["groq", "local", "gemini"])
+    stt_off: list = field(default_factory=lambda: ["gemini"])
     groq_api_key: str = ""  # the active key (kept in sync with groq_keys[groq_key_active])
     groq_keys: list = field(default_factory=list)  # [[name, key]]: several Groq keys, each its own limits
     groq_key_active: int = 0
@@ -131,6 +138,7 @@ class Settings:
     notify_mode: str = "all"
     groq_model: str = "whisper-large-v3"
     groq_chunk: str = "balanced"
+    live_chunk: str = "balanced"  # Gemini Live: how long a transcript line gets (short | balanced | long)
     languages: list = field(default_factory=lambda: ["uk", "ru", "en"])
     math_speech: bool = True
     math_formulas: bool = True
@@ -144,7 +152,11 @@ class Settings:
     shot_open: bool = True  # a double click on a screenshot in the strip opens it large
     auto_answer: bool = False  # answer by itself when a question is heard in the transcript
     auto_answer_source: str = "them"  # them (sound of the computer) | all | me (microphone)
-    llm_provider: str = "claude"  # claude (Claude Code subscription) | gemini (Google AI Studio key)
+    llm_provider: str = "claude"  # claude (Claude Code subscription) | gemini (AI Studio key) | chatgpt (Codex)
+    chatgpt_model: str = "gpt-6.1-terra"
+    chatgpt_models: list = field(default_factory=list)  # [[id, name]] from the last check of Codex
+    chatgpt_plan: str = ""  # plus | pro | … as Codex reported it
+    formula_model_chatgpt: str = "gpt-6-luna"
     gemini_api_key: str = ""  # the active key (kept in sync with gemini_keys[gemini_key_active])
     gemini_keys: list = field(default_factory=list)  # [[name, key]]: several AI Studio keys, each its own limits
     gemini_key_active: int = 0
@@ -159,6 +171,14 @@ class Settings:
     materials_dir: str = field(default_factory=default_materials_dir)
     materials_recent: list = field(default_factory=list)
     materials_selected: list = field(default_factory=list)
+    lectures_selected: list = field(default_factory=list)  # transcript file names of past lectures
+    tg_token: str = ""  # the user's own Telegram bot (from @BotFather)
+    tg_chat_id: int = 0  # the one chat linked to it with /start <code>
+    tg_chat_name: str = ""
+    tg_auto_send: bool = True  # every answer goes to Telegram, not only those asked from the phone
+    tg_show_minutes: int = 5  # how much of the transcript the «📝 Транскрипт» button shows; 0 = all
+    tg_quiet: bool = False  # a question from Telegram does not bring the window up on the PC
+    tg_fresh: bool = False  # before a question from Telegram the assistant forgets the previous answers
     always_on_top: bool = True
     save_transcript: bool = False
     transcript_dir: str = field(default_factory=default_transcript_dir)
@@ -195,6 +215,17 @@ class Settings:
     def gemini_key_name(self, index: int | None = None) -> str:
         i = self.gemini_key_active if index is None else index
         return self.gemini_keys[i][0] if 0 <= i < len(self.gemini_keys) else ""
+
+    def stt_chain(self) -> list[str]:
+        """The switched-on recognition engines, the most wanted first."""
+        return [e for e in self.stt_order if e not in self.stt_off]
+
+    def stt_groq_mode(self) -> str:
+        """For the Groq card: local (Groq is off) | auto (the PC is after Groq) | groq (nothing after it)."""
+        chain = self.stt_chain()
+        if "groq" not in chain or not self.groq_api_key:
+            return "local"
+        return "auto" if "local" in chain[chain.index("groq"):] else "groq"
 
     def sync_groq_key(self) -> None:
         """groq_api_key = the active one of groq_keys."""
@@ -245,6 +276,8 @@ class Settings:
         for name, default in PATH_FIELDS.items():
             setattr(s, name, from_portable(getattr(s, name), default))
         s.materials_selected = [p for p in s.materials_selected if isinstance(p, str)]
+        s.lectures_selected = [p for p in s.lectures_selected if isinstance(p, str)] \
+            if isinstance(s.lectures_selected, list) else []
         recent = []
         for p in s.materials_recent:
             if isinstance(p, str):
@@ -256,8 +289,25 @@ class Settings:
             s.whisper_model = "small"
         if s.stt_mode not in STT_MODES:
             s.stt_mode = "auto"
+        if "stt_order" not in data:  # settings of 2.2 and older: the order follows the old mode
+            s.stt_order, s.stt_off = {
+                "auto": (["groq", "local", "gemini"], ["gemini"]),
+                "groq": (["groq", "local", "gemini"], ["local", "gemini"]),
+                "local": (["local", "groq", "gemini"], ["groq", "gemini"]),
+                "gemini": (["gemini", "groq", "local"], []),
+            }[s.stt_mode]
+        order = [e for e in s.stt_order if e in STT_ENGINES]
+        s.stt_order = list(dict.fromkeys(order + [e for e in STT_ENGINES if e not in order]))
+        s.stt_off = [e for e in STT_ENGINES if e in s.stt_off]
+        if len(s.stt_off) == len(STT_ENGINES):
+            s.stt_off = [e for e in STT_ENGINES if e != s.stt_order[0]]
         if s.groq_model not in GROQ_MODELS:
             s.groq_model = "whisper-large-v3"
+        s.chatgpt_models = [m for m in s.chatgpt_models if isinstance(m, list) and len(m) == 2 and m[0]]
+        if not s.chatgpt_model:
+            s.chatgpt_model = "gpt-6.1-terra"
+        if not s.formula_model_chatgpt:
+            s.formula_model_chatgpt = "gpt-6-luna"
         if s.llm_provider not in LLM_PROVIDERS:
             s.llm_provider = "claude"
         s.gemini_api_key = s.gemini_api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
@@ -281,6 +331,10 @@ class Settings:
         s.gemini_limits = clean
         if s.groq_chunk not in GROQ_CHUNKS:
             s.groq_chunk = "balanced"
+        if s.live_chunk not in GROQ_CHUNKS:
+            s.live_chunk = "balanced"
+        s.tg_token = s.tg_token.strip() if isinstance(s.tg_token, str) else ""
+        s.tg_chat_id = s.tg_chat_id if isinstance(s.tg_chat_id, int) and s.tg_token else 0
         s.groq_api_key = s.groq_api_key.strip()
         if not s.groq_api_key:
             s.groq_api_key = os.environ.get("GROQ_API_KEY", "").strip()

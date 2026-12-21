@@ -24,7 +24,7 @@ class ReturnBubble(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setFixedSize(SIZE, SIZE)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Recapybara 2.2: открыть окно\nМожно перетащить, правый клик — меню")
+        self.setToolTip("Recapybara 2.3: открыть окно\nМожно перетащить, правый клик — меню")
         self._img = QImage(icon_path)
         self._hover = False
         self._press: QPoint | None = None

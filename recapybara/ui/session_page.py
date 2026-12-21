@@ -180,6 +180,7 @@ class SessionPage(QWidget):
     snap = Signal()
     clear_shots = Signal()
     export = Signal()
+    send_tg = Signal()
     resend_shot = Signal(int)  # index in the full shot list: show this screenshot to the assistant again
     open_shot = Signal(int)  # double click on a thumbnail: open it large
 
@@ -308,6 +309,9 @@ class SessionPage(QWidget):
         self.export_btn = tool_button("export", "Экспорт в PDF: этот ответ или все ответы сессии, можно вместе с "
                                       "транскриптом", size=15)
         self.export_btn.clicked.connect(self.export)
+        self.tg_btn = tool_button("send", "Отправить этот ответ в Telegram", size=15)
+        self.tg_btn.clicked.connect(self.send_tg)
+        self.tg_btn.hide()  # only while a bot is linked
         forget = tool_button("trash", "Забыть или очистить ответы (и транскрипт, если нужно)", size=15)
         forget.clicked.connect(self.clear_answers)
         # which model answered: a small pill right after the status line
@@ -321,7 +325,7 @@ class SessionPage(QWidget):
         ah.addWidget(self.state, 1)
         ah.addWidget(self.model_tag)
         ah.addSpacing(4)
-        for w in (self.prev_btn, self.hist_label, self.next_btn, self.stop_btn, copy, self.export_btn, forget):
+        for w in (self.prev_btn, self.hist_label, self.next_btn, self.stop_btn, copy, self.export_btn, self.tg_btn, forget):
             ah.addWidget(w)
         self.answer = AnswerView()
         al.addLayout(ah)

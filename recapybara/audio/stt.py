@@ -152,6 +152,10 @@ class SttEngine(QThread):
         self._last_final: dict[str, int] = {}
         self._stop = False
         self._dead = False
+        # «Gemini Live» mode: this engine is only the fallback (Groq, then the PC) while Gemini is paused; the PC
+        # model is not loaded in advance then (it loads only if Gemini and Groq both fail)
+        self.standby = False
+        self.groq_allowed = True  # Groq is switched off in the recognition order: not even as a bridge
 
     # ---------- control from the UI thread ----------
     def set_languages(self, languages: list[str]) -> None:
@@ -168,7 +172,7 @@ class SttEngine(QThread):
             self.mode, self.groq_key, self.groq_model = mode, key, model
             self._cond.notify_all()
         if self.isRunning():
-            if mode != "groq":
+            if mode != "groq" and not self.standby:
                 self._ensure_loading()
             self._refresh_label()
 
@@ -220,7 +224,7 @@ class SttEngine(QThread):
                 return
             self.model_name = name
             self._failed_name = ""
-        if self.isRunning() and self.mode != "groq":
+        if self.isRunning() and self.mode != "groq" and not self.standby:
             self._ensure_loading()
             self._refresh_label()
 
@@ -270,13 +274,13 @@ class SttEngine(QThread):
 
     def _prepare(self) -> bool:
         if self.mode == "groq" and not self.groq_key:
-            self.failed.emit("Выбран режим «Только Groq», но ключ Groq не указан. Добавьте ключ в настройках "
-                             "(бесплатно: console.groq.com/keys) или выберите другой режим.")
+            self.failed.emit("Распознавание включено только через Groq, но ключ Groq не указан. Добавьте ключ в "
+                             "настройках (бесплатно: console.groq.com/keys) или включите другой способ.")
             return False
-        if self.mode == "auto" and not self.groq_key:
+        if self.mode == "auto" and not self.groq_key and not self.standby:
             self.warning.emit("Ключ Groq не указан, распознаёт ПК. Бесплатный ключ можно получить на "
                               "console.groq.com/keys")
-        if self.mode != "groq":
+        if self.mode != "groq" and not self.standby:
             self._ensure_loading()  # in "auto" too: the PC is ready the moment the Groq limit runs out
         self._refresh_label()
         return True
@@ -289,7 +293,8 @@ class SttEngine(QThread):
                 raise _Stopped
 
     def _groq_usable(self) -> bool:
-        return bool(self.groq_key) and not self._groq_off and time.time() >= self._groq_paused_until
+        return self.groq_allowed and bool(self.groq_key) and not self._groq_off \
+            and time.time() >= self._groq_paused_until
 
     def _route(self) -> str:
         """groq | local | wait (cloud-only mode during a Groq pause)."""

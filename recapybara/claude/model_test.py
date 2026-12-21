@@ -145,3 +145,62 @@ def test_groq(key: str, model: str) -> dict:
     text = str(res.get("text") or "").strip()
     return _result(ok=True, kind="ok", seconds=seconds, answer=text or "(тишина распознана как тишина)",
                    model_id=model, headers=dict(client.limits), audio=1.0)
+
+
+def test_chatgpt(model: str) -> dict:
+    """One question to ChatGPT by the subscription through Codex (a fresh app-server: the time includes its start).
+    Extra: limits = the subscription windows in Claude's shape, if Codex sent them."""
+    from recapybara.claude.chatgpt import ask_once, classify_error
+    t = time.monotonic()
+    r = ask_once(model, PROMPT, SYSTEM, timeout=TIMEOUT_SEC)
+    seconds = r.get("seconds") or time.monotonic() - t
+    u = {"input": r["usage"]["input"], "output": r["usage"]["output"], "cost": 0.0} if r.get("usage") else None
+    if r.get("ok"):
+        return _result(ok=True, kind="ok", seconds=seconds, answer=r["answer"], model_id=r.get("model_id") or model,
+                       usage=u or {"input": 0, "output": 0, "cost": 0.0}, limits=r.get("limits"))
+    code = str(r.get("code") or "")
+    kind = {"missing": "error", "modelNotFound": "missing", "badRequest": "missing", "unauthorized": "auth",
+            "usageLimitExceeded": "limit", "rateLimitExceeded": "limit", "network": "network",
+            "httpConnectionFailed": "network", "responseStreamConnectionFailed": "network",
+            "responseStreamDisconnected": "network", "serverOverloaded": "network"}.get(code, "error")
+    low = (r.get("error") or "").lower()
+    if kind == "error" and "model" in low and ("not" in low or "unsupported" in low):
+        kind = "missing"
+    error = r.get("error") or "нет ответа"
+    if code != "missing":
+        error = classify_error(error, code)
+    return _result(kind=kind, seconds=seconds, error=error, model_id=r.get("model_id") or model,
+                   usage=u or {"input": 0, "output": 0, "cost": 0.0}, limits=r.get("limits"))
+
+
+def test_gemini_live(key: str, languages: list[str] | None = None) -> dict:
+    """Gemini Transcribe Live 1: opens a stream, sends a second of silence and closes it (no speech, so no text:
+    the check is that Google accepts the key, the model and the sound)."""
+    import base64
+
+    from recapybara.audio.gemini_live import MODEL, URL, GeminiLive, classify
+    from websockets.sync.client import connect
+    eng = GeminiLive([["", key]], 0, False, languages or ["ru"], "")
+    t = time.monotonic()
+    try:
+        with connect(URL + key.strip(), max_size=None, open_timeout=15, close_timeout=2) as ws:
+            ws.send(json.dumps({"setup": eng.setup()}))
+            first = json.loads(ws.recv(timeout=15))
+            if "setupComplete" not in first:
+                return _result(seconds=time.monotonic() - t, error=f"Неожиданный ответ: {str(first)[:120]}",
+                               model_id=MODEL)
+            ready = time.monotonic() - t
+            pcm = base64.b64encode(bytes(32000)).decode("ascii")
+            ws.send(json.dumps({"realtimeInput": {"audio": {"data": pcm, "mimeType": "audio/pcm;rate=16000"}}}))
+            ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+            try:
+                ws.recv(timeout=1.5)  # Google may say nothing about silence: that is fine
+            except TimeoutError:
+                pass
+    except Exception as e:  # noqa: BLE001
+        rcvd = getattr(e, "rcvd", None)
+        err = classify(getattr(rcvd, "code", None), getattr(rcvd, "reason", "") or str(e))
+        kind = {"auth": "auth", "limit": "limit", "model": "missing", "network": "network"}.get(err.kind, "error")
+        return _result(kind=kind, seconds=time.monotonic() - t, error=str(err), model_id=MODEL)
+    return _result(ok=True, kind="ok", seconds=ready, model_id=MODEL, live=True,
+                   answer=f"поток открыт за {ready:.1f} с, звук принят — Google готов распознавать".replace(".", ",", 1))

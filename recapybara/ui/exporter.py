@@ -147,10 +147,10 @@ def transcript_block(rows: list[dict]) -> dict:
 
 def transcript_document(rows: list[dict], session_started: str) -> dict:
     when = datetime.now().strftime("%d.%m.%Y %H:%M")
-    return {"title": "Транскрипт сессии", "subtitle": f"Recapybara 2.2 · сессия от {session_started}",
+    return {"title": "Транскрипт сессии", "subtitle": f"Recapybara 2.3 · сессия от {session_started}",
             "icon": "../icon.png", "pageBreaks": False, "justify": False, "entries": [],
             "transcript": transcript_block(rows), "transcriptOnly": True,
-            "footer": f"Экспортировано из Recapybara 2.2 {when}"}
+            "footer": f"Экспортировано из Recapybara 2.3 {when}"}
 
 
 def document(entries: list[tuple[int, dict]], session_started: str, page_breaks: bool, justify: bool = True,
@@ -161,16 +161,16 @@ def document(entries: list[tuple[int, dict]], session_started: str, page_breaks:
         title = e.get("note") or KIND_NAMES.get(e["title"], "Ответ")
         title = title if len(title) <= 90 else title[:88].rstrip() + "…"
         model = f" · {e['model']}" if e.get("model") else ""
-        subtitle = f"Recapybara 2.2 · ответ от {e['time']}{model} · сессия от {session_started}"
+        subtitle = f"Recapybara 2.3 · ответ от {e['time']}{model} · сессия от {session_started}"
     else:
         n = len(entries)
         word = "ответ" if n % 10 == 1 and n % 100 != 11 else "ответа" if 2 <= n % 10 <= 4 and not \
             12 <= n % 100 <= 14 else "ответов"
         title = "Ответы за сессию"
-        subtitle = f"Recapybara 2.2 · сессия от {session_started} · {n} {word}"
+        subtitle = f"Recapybara 2.3 · сессия от {session_started} · {n} {word}"
     if transcript:
         subtitle += " · с транскриптом"
     return {"title": title, "subtitle": subtitle, "icon": "../icon.png", "pageBreaks": page_breaks, "justify": justify,
-            "footer": f"Экспортировано из Recapybara 2.2 {when}",
+            "footer": f"Экспортировано из Recapybara 2.3 {when}",
             "entries": [entry_data(n, e) for n, e in entries],
             "transcript": transcript_block(transcript) if transcript else None}

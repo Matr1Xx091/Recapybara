@@ -81,6 +81,13 @@
   .tl.old { opacity: .55; border-left: 2px dashed #d9bf73 !important; background: #fdfaf0; }
   .tl.old .t::after { content: attr(data-old); display: block; font-size: 7pt; color: #8a6d1f; }
   footer.doc { margin-top: 26px; color: var(--faint); font-size: 8.5pt; text-align: center; }
+  /* a picture for Telegram: one answer, phone-width card */
+  body.card { padding: 22px 24px 18px; font-size: 11.5pt; }
+  body.card header.doc { margin-bottom: 14px; padding-bottom: 10px; }
+  body.card header.doc img { width: 32px; height: 32px; border-radius: 8px; }
+  body.card header.doc h1 { font-size: 14pt; }
+  body.card .meta, body.card footer.doc { display: none; }
+  body.card .entry { margin: 0; }
 </style>
 </head>
 <body>
@@ -113,6 +120,8 @@
   window.renderDoc = function (data) {
     window.__ready = false;
     document.body.classList.toggle('justify', data.justify !== false);
+    document.body.classList.toggle('card', !!data.card);
+    document.documentElement.style.overflow = data.card ? 'hidden' : '';
     const draw = () => { const d = document.getElementById('doc'); d.innerHTML = buildDoc(data); typography(d); };
     draw();
     // diagrams are laid out asynchronously: draw again once they are ready, then wait for fonts and images

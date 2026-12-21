@@ -5,17 +5,18 @@ import time
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtWidgets import QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from recapybara.core.settings import (CLAUDE_MODELS, GROQ_CHUNKS, GROQ_MODELS, LLM_PROVIDERS, STT_MODES,
-                                      WHISPER_MODELS, Settings)
+from recapybara.core.settings import (CHATGPT_MODELS_DEFAULT, CLAUDE_MODELS, GROQ_CHUNKS, GROQ_MODELS,
+                                      LLM_PROVIDERS, WHISPER_MODELS, Settings)
 from recapybara.core.keys import key_title
 from recapybara.ui import icons, theme
 from recapybara.ui.controls import ElidedLabel, Segmented, StatusDot
+from recapybara.ui.stt_order import ChainHint, EngineOrder, chain_hint, pinned_hint
 from recapybara.ui.usage_view import fit_height
 
-MODE_HINTS = {
-    "auto": "Groq, а когда кончится бесплатный лимит или пропадёт интернет — ПК. Потом снова Groq.",
-    "groq": "Только облако. При исчерпании лимита фразы ждут его восстановления.",
-    "local": "Только этот компьютер. Пока модель ПК загружается, работает Groq (если есть ключ).",
+LIVE_CHUNK_HINTS = {
+    "short": "Новая строка каждые 3–7 с: коротко, но фразы чаще рвутся посередине.",
+    "balanced": "Строки по 5–10 с, режутся на паузах между словами.",
+    "long": "Длинные строки до 12 с: меньше разрывов, дольше серый черновик.",
 }
 CHUNK_HINTS = {
     "short": "Фразы уходят каждые 2–6 с: текст появляется быстрее, лимит Groq тратится быстрее.",
@@ -24,12 +25,35 @@ CHUNK_HINTS = {
 }
 
 
+def chip_text(text: str) -> str:
+    """A short name for the status chip (the full text goes to the tooltip and the popup)."""
+    t = text.replace(" · вручную", "")
+    if t.startswith("Gemini Live на паузе"):
+        return "Gemini: пауза"
+    if t.startswith("Gemini Live недоступен"):
+        return "Gemini: нет связи"
+    if t.startswith("Gemini"):
+        return "Gemini Live"
+    if t.startswith("Лимит Groq"):
+        return "Groq: лимит"
+    if t.startswith("Groq"):
+        return "Groq turbo" if "turbo" in t.split(" · ")[1 if " · " in t else 0] else "Groq"
+    if t.startswith("ПК ·"):
+        parts = t.split(" (")[0].split(" · ")
+        return f"ПК · {parts[1]}" if len(parts) > 1 else "ПК"
+    if t.startswith("Загрузка модели Whisper"):
+        return "ПК: загрузка"
+    if t.startswith("Распознавание недоступно"):
+        return "Нет распознавания"
+    return t.split("…")[0].split(" (")[0]
+
+
 def chip_color(text: str, busy: bool) -> str:
     if "недоступно" in text:
         return theme.ERROR
     if busy:
         return theme.WARN
-    return theme.OK if ("GPU" in text or text.startswith("Groq")) else theme.MUTED
+    return theme.OK if ("GPU" in text or text.startswith(("Groq", "Gemini ·"))) else theme.MUTED
 
 
 class SttChip(QWidget):
@@ -45,10 +69,15 @@ class SttChip(QWidget):
         self.label.setObjectName("faint")
         self.arrow = QLabel()
         self.arrow.setPixmap(icons.pixmap("down", theme.FAINT, 11, stroke=2.2))
+        self.pin = QLabel()
+        self.pin.setPixmap(icons.pixmap("pin", theme.ACCENT_HOVER, 12, stroke=2.2))
+        self.pin.setToolTip("Выбран вручную")
+        self.pin.hide()
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(5)
         lay.addWidget(self.dot)
+        lay.addWidget(self.pin)
         lay.addWidget(self.label)
         lay.addWidget(self.arrow)
         self.full = ""
@@ -57,7 +86,8 @@ class SttChip(QWidget):
     def set(self, text: str, color: str, tip: str = "") -> None:
         self.full = tip or text
         self.color = color
-        self.label.setText(text)
+        self.pin.setVisible("вручную" in self.full)
+        self.label.setText(chip_text(text))
         self.dot.set_color(color)
         self.setToolTip(f"{self.full}\nНажмите, чтобы сменить режим или модель")
 
@@ -76,7 +106,8 @@ def _label(text: str = "", name: str = "") -> QLabel:
 class SttPopup(QWidget):
     """Card with the recognition switches; every change applies right away."""
 
-    changed = Signal(str, str, str, str)  # mode, groq model, PC model, chunk preset
+    changed = Signal(list, list, str, str, str, str)  # order, off, Groq model, PC model, Groq chunking, Gemini lines
+    pinned = Signal(str)  # a way picked by hand for now ("" — back to the order)  # mode, groq model, PC model, chunk preset
     key_picked = Signal(int)  # index in settings.groq_keys
 
     def __init__(self, parent=None):
@@ -113,9 +144,13 @@ class SttPopup(QWidget):
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(6)
-        self.mode = Segmented(STT_MODES)
-        self.mode_hint = _label("", "faint")
-        self.mode_hint.setWordWrap(True)
+        self.order = EngineOrder(pinnable=True)
+        self.order.pinned.connect(self._on_pinned)
+        self.live_chunk = Segmented(GROQ_CHUNKS)
+        self.live_chunk.setToolTip("Как часто Gemini Live начинает новую строку в транскрипте")
+        self.live_chunk_hint = _label("", "faint")
+        self.live_chunk_hint.setWordWrap(True)
+        self.mode_hint = ChainHint()
         self.groq_model = Segmented(GROQ_MODELS)
         self.chunk = Segmented(GROQ_CHUNKS)
         self.chunk_hint = _label("", "faint")
@@ -123,10 +158,17 @@ class SttPopup(QWidget):
         self.local_model = Segmented(WHISPER_MODELS)
         self.key_hint = _label("Ключ Groq не указан: добавьте его в настройках (бесплатно на console.groq.com/keys).",
                                "faint")
+        self.live_hint = _label("Ключ Gemini не указан: Gemini Live работает по ключу Gemini из настроек "
+                                "(«Ассистент» → Gemini API, бесплатно на aistudio.google.com/apikey).", "faint")
+        self.live_hint.setWordWrap(True)
+        self.live_hint.setStyleSheet(f"color: {theme.WARN};")
         self.key_hint.setWordWrap(True)
         self.key_hint.setStyleSheet(f"color: {theme.WARN};")
+        b.addWidget(self.order)
+        b.addWidget(self.mode_hint)
+        b.addSpacing(2)
         r = 0
-        for title, w, hint in (("Где", self.mode, self.mode_hint), ("Groq", self.groq_model, None),
+        for title, w, hint in (("Строки Gemini", self.live_chunk, self.live_chunk_hint), ("Groq", self.groq_model, None),
                                ("Отправка", self.chunk, self.chunk_hint), ("Модель ПК", self.local_model, None)):
             grid.addWidget(_label(title, "muted"), r, 0, Qt.AlignmentFlag.AlignVCenter)
             grid.addWidget(w, r, 1)
@@ -146,20 +188,24 @@ class SttPopup(QWidget):
         grid.setColumnStretch(1, 1)
         b.addLayout(grid)
         b.addWidget(self.key_hint)
+        b.addWidget(self.live_hint)
         foot = _label("Меняется сразу, без остановки записи. Новая модель ПК загружается в фоне — "
                       "до этого работает прежняя или Groq.", "faint")
         foot.setWordWrap(True)
         b.addWidget(foot)
 
-        for w in (self.mode, self.groq_model, self.chunk, self.local_model):
+        for w in (self.order, self.groq_model, self.chunk, self.local_model, self.live_chunk):
             w.changed.connect(self._on_change)
 
-    def load(self, s: Settings, engine_text: str, color: str) -> None:
-        self.mode.set_value(s.stt_mode)
+    def load(self, s: Settings, engine_text: str, color: str, pinned: str = "") -> None:
+        self.order.set_pinned(pinned)
+        self.order.set_state(s.stt_order, s.stt_off)
+        self.live_chunk.set_value(s.live_chunk)
         self.groq_model.set_value(s.groq_model)
         self.chunk.set_value(s.groq_chunk)
         self.local_model.set_value(s.whisper_model)
         self._has_key = bool(s.groq_api_key)
+        self._has_gemini = bool(s.gemini_api_key)
         self._loading = True
         self.groq_keys.clear()
         for i, (name, key) in enumerate(s.groq_keys):
@@ -173,23 +219,50 @@ class SttPopup(QWidget):
     def set_engine(self, text: str, color: str) -> None:
         self.now_label.setText(f"Сейчас: {text}" if text else "Сейчас: —")
         self.now_dot.set_color(color)
+        self._engine_text = text
+        if hasattr(self, "_has_key"):
+            self._update_status()
+
+    def _update_status(self) -> None:
+        """On the cards: which one recognises right now, and whose key is missing."""
+        text = getattr(self, "_engine_text", "")
+        now = "gemini" if text.startswith("Gemini ·") else "groq" if text.startswith("Groq") else \
+            "local" if text.startswith("ПК") else ""
+        chain = self.order.chain()
+        for k, has in (("gemini", self._has_gemini), ("groq", self._has_key), ("local", True)):
+            if not has:
+                self.order.set_status(k, "нет ключа", theme.WARN if k in chain else theme.FAINT)
+            elif k == now and k in chain:
+                self.order.set_status(k, "сейчас", theme.OK)
+            else:
+                self.order.set_status(k)
 
     def _update(self) -> None:
-        mode = self.mode.value() or "auto"
-        self.mode_hint.setText(MODE_HINTS[mode])
+        chain = self.order.chain()
+        pinned = self.order.pinned_key
+        self.mode_hint.setText(pinned_hint(pinned) if pinned else chain_hint(chain))
         self.chunk_hint.setText(CHUNK_HINTS[self.chunk.value() or "balanced"])
-        cloud = mode != "local"
+        self.live_chunk_hint.setText(LIVE_CHUNK_HINTS[self.live_chunk.value() or "balanced"])
+        self.live_chunk.setEnabled("gemini" in chain)
+        cloud = "groq" in chain
         self.groq_model.setEnabled(cloud and self._has_key)
-        self.chunk.setEnabled(self._has_key)
-        self.key_hint.setVisible(not self._has_key)
+        self.chunk.setEnabled(cloud and self._has_key)
+        self.key_hint.setVisible(False)  # «нет ключа» is on the Groq card now
+        self.live_hint.setVisible("gemini" in chain and not self._has_gemini)
         self.groq_keys.setVisible(self._many_keys)
         self.groq_keys_label.setVisible(self._many_keys)
         self.groq_keys.setEnabled(cloud)
+        self._update_status()
         fit_height(self)
 
     def _on_change(self) -> None:
         self._update()
-        self.changed.emit(self.mode.value(), self.groq_model.value(), self.local_model.value(), self.chunk.value())
+        self.changed.emit(self.order.order(), self.order.off(), self.groq_model.value(), self.local_model.value(),
+                          self.chunk.value(), self.live_chunk.value())
+
+    def _on_pinned(self, key: str) -> None:
+        self._update()
+        self.pinned.emit(key)
 
     def show_under(self, anchor: QWidget) -> None:
         fit_height(self)
@@ -212,6 +285,7 @@ def place_under(popup: QWidget, anchor: QWidget) -> None:
 AI_HINTS = {
     "claude": "Claude по вашей подписке через Claude Code: лимиты подписки.",
     "gemini": "Gemini по бесплатному ключу Google AI Studio: свои дневные и минутные лимиты на каждую модель.",
+    "chatgpt": "ChatGPT по вашей подписке через Codex: лимиты подписки на 5 часов и на неделю.",
 }
 EFFORT_TITLES = {"low": "Быстро", "medium": "Баланс", "high": "Тщательно"}
 
@@ -261,6 +335,8 @@ class AiPopup(QWidget):
         self.claude_model = Segmented(CLAUDE_MODELS)
         self.gemini_model = QComboBox()
         self.gemini_model.setMaxVisibleItems(14)
+        self.chatgpt_model = QComboBox()
+        self.chatgpt_model.setMaxVisibleItems(14)
         self.effort = Segmented(EFFORT_TITLES)
         self.key_pick = QComboBox()
         self.key_pick.setToolTip("Какой ключ Gemini отвечает. У каждого ключа свои лимиты")
@@ -276,6 +352,7 @@ class AiPopup(QWidget):
         grid.addWidget(self.model_label, 2, 0)
         grid.addWidget(self.claude_model, 2, 1)
         grid.addWidget(self.gemini_model, 3, 1)
+        grid.addWidget(self.chatgpt_model, 2, 1)
         grid.addWidget(_label("Скорость", "muted"), 4, 0)
         grid.addWidget(self.effort, 4, 1)
         grid.setColumnStretch(1, 1)
@@ -293,6 +370,7 @@ class AiPopup(QWidget):
         self.claude_model.changed.connect(self._on_change)
         self.effort.changed.connect(self._on_change)
         self.gemini_model.currentIndexChanged.connect(lambda _i: self._on_change())
+        self.chatgpt_model.currentIndexChanged.connect(lambda _i: self._on_change())
 
     def load(self, s: Settings, now_text: str, color: str) -> None:
         self._loading = True
@@ -308,6 +386,14 @@ class AiPopup(QWidget):
         for mid, name in models:
             self.gemini_model.addItem(f"{name}  ·  {mid}" if name != mid else mid, mid)
         self.gemini_model.setCurrentIndex(max(0, self.gemini_model.findData(s.gemini_model)))
+        self.chatgpt_model.clear()
+        cx = [tuple(m) for m in s.chatgpt_models] or [tuple(m) for m in CHATGPT_MODELS_DEFAULT]
+        if s.chatgpt_model not in [m for m, _ in cx]:
+            cx.insert(0, (s.chatgpt_model, s.chatgpt_model))
+        for mid, name in cx:
+            self.chatgpt_model.addItem(name if name != mid else mid, mid)
+            self.chatgpt_model.setItemData(self.chatgpt_model.count() - 1, mid, Qt.ItemDataRole.ToolTipRole)
+        self.chatgpt_model.setCurrentIndex(max(0, self.chatgpt_model.findData(s.chatgpt_model)))
         self.key_pick.clear()
         for name, key in s.gemini_keys:
             self.key_pick.addItem(f"{name} · …{key[-4:]}" if len(key) > 8 else name)
@@ -321,8 +407,9 @@ class AiPopup(QWidget):
         p = self.provider.value() or "claude"
         gem = p == "gemini"
         self.hint.setText(AI_HINTS[p])
-        self.claude_model.setVisible(not gem)
+        self.claude_model.setVisible(p == "claude")
         self.gemini_model.setVisible(gem)
+        self.chatgpt_model.setVisible(p == "chatgpt")
         many = gem and len(self._s.gemini_keys) > 1
         self.key_pick.setVisible(many)
         self.key_label.setVisible(many)
@@ -343,7 +430,8 @@ class AiPopup(QWidget):
             return
         self._update()
         p = self.provider.value() or "claude"
-        model = self.gemini_model.currentData() if p == "gemini" else self.claude_model.value()
+        model = {"gemini": self.gemini_model.currentData(), "chatgpt": self.chatgpt_model.currentData()}.get(
+            p, self.claude_model.value())
         self.changed.emit(p, model or "", self.effort.value())
 
     def show_under(self, anchor: QWidget) -> None:

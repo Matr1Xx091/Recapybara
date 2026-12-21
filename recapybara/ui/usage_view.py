@@ -116,7 +116,7 @@ class UsageChip(QWidget):
         else:
             v = stats.five_hour()
             if v is not None:
-                parts.append(f"Claude {round(v * 100)}%")
+                parts.append(f"{'ChatGPT' if provider == 'chatgpt' else 'Claude'} {round(v * 100)}%")
             elif tokens:
                 parts.append(format_tokens(tokens) + " ток.")
         if v is not None:
@@ -400,7 +400,7 @@ class UsagePopup(QWidget):
              gemini_model: str = "", formula_model: str = "") -> None:
         self._clear()
         b = self.body
-        ai = "Gemini" if provider == "gemini" else "Claude"
+        ai = {"gemini": "Gemini", "chatgpt": "ChatGPT"}.get(provider, "Claude")
         b.addWidget(_label("Расход в этой сессии", "cardTitle"))
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -464,7 +464,7 @@ class UsagePopup(QWidget):
             self._swap()
             return
         b.addSpacing(6)
-        b.addWidget(_label("Лимит подписки Claude", "cardTitle"))
+        b.addWidget(_label(f"Лимит подписки {ai}", "cardTitle"))
         names = {"five_hour": "5 часов", "seven_day": "Неделя", "seven_day_opus": "Неделя · Opus",
                  "seven_day_sonnet": "Неделя · Sonnet"}
         shown = 0
@@ -499,7 +499,9 @@ class UsagePopup(QWidget):
         foot.addWidget(_label(when, "faint"), 1)
         btn = QPushButton("Обновить")
         btn.setEnabled(not checking)
-        btn.setToolTip("Короткий запрос к Claude Haiku, чтобы узнать текущий лимит (расход почти нулевой)")
+        btn.setToolTip("Codex прочитает лимит подписки из аккаунта: без запроса к модели, бесплатно"
+                       if provider == "chatgpt" else
+                       "Короткий запрос к Claude Haiku, чтобы узнать текущий лимит (расход почти нулевой)")
         btn.clicked.connect(self.refresh)
         foot.addWidget(btn)
         b.addLayout(foot)

@@ -8,18 +8,23 @@ from PySide6.QtWidgets import (QComboBox, QFormLayout, QHBoxLayout, QKeySequence
                                QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
 
 from recapybara.claude import cli as claude_cli
+from recapybara.claude import chatgpt as chatgpt_api
 from recapybara.audio.groq_stt import GroqClient, GroqError
 from recapybara.claude import gemini as gemini_api
 from recapybara.core import usage as usage_mod
-from recapybara.core.settings import (ANSWER_LANGUAGES, CLAUDE_MODELS, DOCK_POSITIONS, EFFORTS, GROQ_CHUNKS,
+from recapybara.core.settings import (ANSWER_LANGUAGES, CHATGPT_MODELS_DEFAULT, CLAUDE_MODELS, DOCK_POSITIONS,
+                                      EFFORTS, GROQ_CHUNKS,
                                       GEMINI_TIER_INFO, GEMINI_TIERS, GROQ_MODELS, LANGUAGES, LLM_PROVIDERS,
-                                      STT_MODES, WHISPER_MODELS, WINDOW_MODES, Settings)
+                                      WHISPER_MODELS, WINDOW_MODES, Settings)
 from recapybara.core.questions import AUTO_SOURCES
 from recapybara.ui import icons, theme
+from recapybara.ui.stt_order import ChainHint, EngineOrder, chain_hint
+from recapybara.ui.stt_view import LIVE_CHUNK_HINTS
 from recapybara.ui.controls import Card, HintLabel, Segmented, StatusDot, SwitchRow, tool_button
 from recapybara.ui.devices import DevicePanel
 from recapybara.ui.key_ring import KeyRing
 from recapybara.ui.materials_panel import MaterialsPanel
+from recapybara.ui.tg_card import TelegramCard
 
 WHISPER_HINTS = {
     "tiny": "Самая быстрая, точность низкая.",
@@ -28,12 +33,6 @@ WHISPER_HINTS = {
     "medium": "Точнее small, но медленнее. Занимает ≈1,5 ГБ видеопамяти.",
     "large-v3-turbo": "Самая точная для терминов и формул (≈1,1 ГБ видеопамяти), но фраза появляется "
                       "≈1–2 с позже. Первый запуск скачивает ≈1,6 ГБ.",
-}
-STT_MODE_HINTS = {
-    "auto": "Сначала облако Groq: бесплатно, точно и не нагружает компьютер. Когда бесплатный лимит "
-            "закончится или пропадёт интернет, распознавать начнёт ПК, а потом снова Groq.",
-    "groq": "Только облако. Если лимит закончится, фразы будут ждать, пока он восстановится.",
-    "local": "Только Whisper на этом компьютере, без интернета.",
 }
 GROQ_HINT = ('Бесплатный ключ: <a href="https://console.groq.com/keys" style="color:#9aa4ff">console.groq.com/keys</a>'
              ' (вход через Google). Бесплатного лимита хватает на несколько часов речи в день; точные цифры '
@@ -44,7 +43,19 @@ PROVIDER_HINTS = {
     "claude": "Claude через Claude Code по вашей подписке: без ключей, лимиты подписки.",
     "gemini": "Gemini через бесплатный ключ Google AI Studio: полностью заменяет Claude — ответы, материалы, "
               "скрины и умные формулы. Менять можно и во время лекции.",
+    "chatgpt": "ChatGPT по вашей подписке (Plus и выше) через Codex от OpenAI: без ключей, лимиты подписки "
+               "на 5 часов и на неделю. Ответы, материалы, скрины и умные формулы.",
 }
+CHATGPT_HINTS = (  # by the model family, from the lightest to the strongest
+    ("luna", "Luna — самая быстрая и экономная: по подписке Plus хватает на сотни ответов за 5 часов."),
+    ("terra", "Terra — быстрая и точная: хороший выбор для лекций, лимита Plus хватает надолго."),
+    ("sol", "Sol — умнее для задач, лимит подписки тратится заметно быстрее."),
+    ("astra", "Astra — самая сильная модель, лимит подписки Plus тратится быстрее всего."),
+)
+
+
+def chatgpt_hint(mid: str) -> str:
+    return next((t for k, t in CHATGPT_HINTS if k in (mid or "").lower()), "")
 EFFORT_HINTS = {
     "low": "Отвечает быстрее всего. Для коротких вопросов на лекции.",
     "medium": "Думает дольше, лучше для задач.",
@@ -93,6 +104,9 @@ def _label(text: str) -> QLabel:
 class SettingsPage(QScrollArea):
     opacity_preview = Signal(float)
     _status = Signal(str, str)
+    _cx_status = Signal(dict)
+    _live_status = Signal(bool, str)
+    chatgpt_checked = Signal(dict)  # the window keeps the plan and the subscription windows
     _groq_status = Signal(bool, str)
     _gemini_status = Signal(bool, str, list)
     window_pref = Signal(str, bool)  # applied right away: hide_taskbar / plain_cursor
@@ -104,7 +118,10 @@ class SettingsPage(QScrollArea):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         s = settings
         self.claude_state = "checking"
+        self.chatgpt_state = "unknown"
         self._status.connect(self._apply_status)
+        self._cx_status.connect(self._apply_cx_status)
+        self._live_status.connect(self._apply_live_status)
         self._groq_status.connect(self._apply_groq_status)
         self._gemini_status.connect(self._apply_gemini_status)
 
@@ -116,9 +133,10 @@ class SettingsPage(QScrollArea):
         audio.body.addWidget(self.devices)
 
         # materials
-        mats = Card("Материалы", "Отмеченные файлы ассистент изучит один раз в начале сессии и будет на них опираться: "
-                                 "конспекты, слайды, методички, задачи.", icon_name="book")
-        self.materials = MaterialsPanel(s.materials_dir, s.materials_selected, s.materials_recent)
+        mats = Card("Материалы", "Отмеченные файлы и прошлые лекции ассистент изучит один раз в начале сессии и "
+                                 "будет на них опираться: конспекты, слайды, методички, задачи.", icon_name="book")
+        self.materials = MaterialsPanel(s.materials_dir, s.materials_selected, s.materials_recent,
+                                        s.transcript_dir, s.lectures_selected)
         mats.body.addWidget(self.materials)
 
         # assistant: Claude Code or Gemini API
@@ -225,6 +243,44 @@ class SettingsPage(QScrollArea):
         self._update_tier_hint()
         gb.addLayout(fg)
         claude.body.addWidget(self.gemini_box)
+
+        # ChatGPT: the subscription through Codex (no keys): login state, plan and the model
+        self.chatgpt_box = QWidget()
+        xb = QVBoxLayout(self.chatgpt_box)
+        xb.setContentsMargins(0, 0, 0, 0)
+        xb.setSpacing(10)
+        self.cx_dot = StatusDot()
+        self.cx_dot.set_color(theme.FAINT)
+        self.cx_label = QLabel("Нажмите «Проверить», чтобы найти Codex и вход в ChatGPT")
+        self.cx_label.setWordWrap(True)
+        self.cx_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.cx_login = QPushButton("Войти")
+        self.cx_login.setToolTip("Откроется окно Codex и браузер: войдите в аккаунт ChatGPT с подпиской")
+        self.cx_login.clicked.connect(self._chatgpt_login)
+        self.cx_login.hide()
+        self.cx_check = QPushButton("Проверить")
+        self.cx_check.setToolTip("Найти Codex, проверить вход и загрузить список моделей вашей подписки")
+        self.cx_check.clicked.connect(self.check_chatgpt)
+        xr = QHBoxLayout()
+        xr.setSpacing(8)
+        xr.addWidget(self.cx_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        xr.addWidget(self.cx_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        xr.addWidget(self.cx_login, 0, Qt.AlignmentFlag.AlignVCenter)
+        xr.addWidget(self.cx_check, 0, Qt.AlignmentFlag.AlignVCenter)
+        xb.addLayout(xr)
+        fx = _form()
+        self._cx_models = [list(m) for m in s.chatgpt_models] or [list(m) for m in CHATGPT_MODELS_DEFAULT]
+        self.chatgpt_model = _shrinkable(QComboBox())
+        self.chatgpt_model.setMaxVisibleItems(14)
+        self.chatgpt_hint = HintLabel()
+        self._fill_cx_models(self.chatgpt_model, s.chatgpt_model)
+        self.chatgpt_model.currentIndexChanged.connect(
+            lambda: self.chatgpt_hint.setText(chatgpt_hint(self.chatgpt_model.currentData() or "")))
+        self.chatgpt_hint.setText(chatgpt_hint(s.chatgpt_model))
+        fx.addRow(_label("Модель"), self.chatgpt_model)
+        fx.addRow("", self.chatgpt_hint)
+        xb.addLayout(fx)
+        claude.body.addWidget(self.chatgpt_box)
         # for every assistant: charts, diagrams, drawings and Python plots drawn right in the answer
         self.provider.changed.connect(self._update_provider)
 
@@ -303,9 +359,9 @@ class SettingsPage(QScrollArea):
         rec = Card("Распознавание речи", icon_name="list")
         f2 = _form()
         self._rec_form = f2
-        self.stt_mode = Segmented(STT_MODES)
-        self.stt_mode.set_value(s.stt_mode)
-        self.stt_mode_hint = HintLabel()
+        self.stt_order = EngineOrder()
+        self.stt_order.set_state(s.stt_order, s.stt_off)
+        self.stt_mode_hint = ChainHint()
         self.groq_key = QLineEdit(s.groq_api_key)
         self.groq_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.groq_key.setPlaceholderText("gsk_…")
@@ -327,9 +383,34 @@ class SettingsPage(QScrollArea):
         self.groq_chunk.set_value(s.groq_chunk)
         self.groq_chunk.setToolTip("Как часто фразы уходят в Groq. Чаще — текст появляется быстрее, "
                                    "но лимит расходуется быстрее")
-        self.stt_mode.changed.connect(self._update_stt_mode)
-        f2.addRow(_label("Где распознавать"), self.stt_mode)
+        self.stt_order.changed.connect(self._update_stt_mode)
+        f2.addRow(_label("Порядок"), self.stt_order)
         f2.addRow("", self.stt_mode_hint)
+        self.live_dot = StatusDot()
+        self.live_dot.set_color(theme.FAINT)
+        self.live_label = QLabel("Модель Gemini Transcribe Live 1, ключ Gemini из «Ассистента»")
+        self.live_label.setObjectName("muted")
+        self.live_label.setWordWrap(True)
+        self.live_check = QPushButton("Проверить")
+        self.live_check.setToolTip("Открыть поток Gemini Live с ключом Gemini (звук не отправляется)")
+        self.live_check.clicked.connect(self.check_live)
+        self.live_row = QWidget()
+        lr = QHBoxLayout(self.live_row)
+        lr.setContentsMargins(0, 0, 0, 0)
+        lr.setSpacing(8)
+        lr.addWidget(self.live_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        lr.addWidget(self.live_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        lr.addWidget(self.live_check, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._live_label_title = _label("Gemini Live")
+        f2.addRow(self._live_label_title, self.live_row)
+        self.live_chunk = Segmented(GROQ_CHUNKS)
+        self.live_chunk.set_value(s.live_chunk)
+        self.live_chunk.setToolTip("Как часто Gemini Live начинает новую строку в транскрипте")
+        self.live_chunk_hint = HintLabel()
+        self.live_chunk.changed.connect(self._update_live_chunk)
+        self._live_chunk_title = _label("Строки Gemini")
+        f2.addRow(self._live_chunk_title, self.live_chunk)
+        f2.addRow("", self.live_chunk_hint)
         self._groq_key_row = gk
         self.groq_ring = KeyRing(self.groq_key, "Groq", "Когда у ключа заканчивается бесплатный лимит, распознавание "
                                  "сразу продолжает следующий ключ — без перехода на ПК.", self)
@@ -378,11 +459,16 @@ class SettingsPage(QScrollArea):
         self.formula_claude.set_value(s.formula_model_claude)
         self.formula_gemini = _shrinkable(QComboBox())
         self.formula_gemini.setMaxVisibleItems(14)
+        self.formula_chatgpt = _shrinkable(QComboBox())
+        self.formula_chatgpt.setMaxVisibleItems(14)
+        self._fill_cx_models(self.formula_chatgpt, s.formula_model_chatgpt)
+        self.formula_chatgpt.currentIndexChanged.connect(self._update_formula_hint)
         self.formula_hint = HintLabel()
         fm = QVBoxLayout()
         fm.setSpacing(0)
         fm.addWidget(self.formula_claude)
         fm.addWidget(self.formula_gemini)
+        fm.addWidget(self.formula_chatgpt)
         fb.addRow(_label("Модель формул"), fm)
         fb.addRow("", self.formula_hint)
         self.formula_box.setLayout(fb)
@@ -396,6 +482,9 @@ class SettingsPage(QScrollArea):
         self.math_formulas.toggled.connect(lambda on: self._show_formula_box(on, animate=True))
         self._show_formula_box(s.math_formulas, animate=False)
         self._update_whisper_hint()
+        for edit in (self.gemini_key, self.groq_key):
+            edit.textChanged.connect(self._update_engine_status)
+        self.whisper.changed.connect(self._update_engine_status)
         self._update_stt_mode()
         self._update_provider()
 
@@ -457,6 +546,9 @@ class SettingsPage(QScrollArea):
         for w in (self.hide_cap, self.plain_cursor, self.to_tray, self.save_tr):
             priv.body.addWidget(w)
 
+        # telegram
+        self.tg_card = TelegramCard(s.tg_token, s.tg_auto_send, s.tg_quiet, s.tg_fresh)
+
         # hotkeys
         keys = Card("Горячие клавиши", "Работают во всех программах, даже когда окно свёрнуто.", icon_name="sliders")
         f3 = _form()
@@ -474,7 +566,7 @@ class SettingsPage(QScrollArea):
         lay.setContentsMargins(16, 6, 16, 16)
         lay.setSpacing(12)
         # from what matters most to what is set once and forgotten
-        for w in (audio, claude, answers, mats, rec, win, priv, keys):
+        for w in (audio, claude, answers, mats, rec, win, priv, self.tg_card, keys):
             lay.addWidget(w)
         lay.addStretch(1)
         self.setWidget(content)
@@ -513,11 +605,84 @@ class SettingsPage(QScrollArea):
         self.provider_hint.setText(PROVIDER_HINTS[p])
         self.claude_box.setVisible(p == "claude")
         self.gemini_box.setVisible(p == "gemini")
+        self.chatgpt_box.setVisible(p == "chatgpt")
         self.gemini_model.setEnabled(bool(self.gemini_key.text().strip()))
         if hasattr(self, "formula_claude"):
             self.formula_claude.setVisible(p == "claude")
             self.formula_gemini.setVisible(p == "gemini")
+            self.formula_chatgpt.setVisible(p == "chatgpt")
             self._update_formula_hint()
+        if p == "chatgpt" and self.chatgpt_state == "unknown":
+            self.check_chatgpt()
+
+    # ---------- ChatGPT (Codex) ----------
+    def _fill_cx_models(self, combo: QComboBox, current: str) -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        items = [tuple(m) for m in self._cx_models]
+        if current and current not in [m for m, _ in items]:
+            items.insert(0, (current, current))
+        for mid, name in items:
+            combo.addItem(_model_title(mid, name), mid)
+            combo.setItemData(combo.count() - 1, mid, Qt.ItemDataRole.ToolTipRole)
+        combo.setCurrentIndex(max(0, combo.findData(current)))
+        _fit_popup(combo)
+        combo.blockSignals(False)
+
+    def check_chatgpt(self) -> None:
+        self.chatgpt_state = "checking"
+        self.cx_check.setEnabled(False)
+        self.cx_dot.set_color(theme.FAINT)
+        self.cx_label.setText("Проверяю Codex и вход в ChatGPT…")
+        threading.Thread(target=lambda: self._cx_status.emit(chatgpt_api.probe()), daemon=True).start()
+
+    def _apply_cx_status(self, r: dict) -> None:
+        state = r.get("state", "error")
+        self.chatgpt_state = state
+        self.cx_check.setEnabled(True)
+        self.cx_dot.set_color(theme.OK if state == "ready" else theme.ERROR)
+        self.cx_label.setText(f"ChatGPT: {r.get('text', '')}" if state == "ready" else r.get("text", ""))
+        self.cx_login.setVisible(state == "unauthorized")
+        models = r.get("models") or []
+        if models:
+            self._cx_models = [list(m) for m in models]
+            ids = [m for m, _ in models]
+            cur = self.chatgpt_model.currentData() or ""
+            if cur not in ids:  # the saved model is gone: the lecture default, else the account's default
+                cur = next((m for m in ids if "terra" in m), r.get("default") or ids[0])
+            self._fill_cx_models(self.chatgpt_model, cur)
+            fcur = self.formula_chatgpt.currentData() or ""
+            if fcur not in ids:
+                fcur = next((m for m in ids if "luna" in m), ids[-1])
+            self._fill_cx_models(self.formula_chatgpt, fcur)
+            self.chatgpt_hint.setText(chatgpt_hint(cur))
+        self.chatgpt_checked.emit(r)
+
+    def _chatgpt_login(self) -> None:
+        err = chatgpt_api.start_login()
+        if err:
+            self.cx_label.setText(err)
+        else:
+            self.cx_label.setText("Войдите в аккаунт ChatGPT в открывшемся браузере, затем нажмите «Проверить».")
+
+    # ---------- Gemini Live ----------
+    def check_live(self) -> None:
+        from recapybara.audio import gemini_live
+        key = self.gemini_key.text().strip() or next((k for _n, k in self._keys if k.strip()), "")
+        if not key:
+            self._apply_live_status(False, "Нужен ключ Gemini: добавьте его в карточке «Ассистент» → Gemini API "
+                                           "(бесплатно на aistudio.google.com/apikey)")
+            return
+        self.live_check.setEnabled(False)
+        self.live_dot.set_color(theme.FAINT)
+        self.live_label.setText("Проверяю Gemini Live…")
+        langs = self.langs.values()
+        threading.Thread(target=lambda: self._live_status.emit(*gemini_live.check(key, langs)), daemon=True).start()
+
+    def _apply_live_status(self, ok: bool, text: str) -> None:
+        self.live_check.setEnabled(True)
+        self.live_dot.set_color(theme.OK if ok else theme.ERROR)
+        self.live_label.setText(text)
 
     # ---------- Gemini plan and limits ----------
     def set_detected_tier(self, tier: str, stale: list | None = None) -> None:
@@ -614,7 +779,12 @@ class SettingsPage(QScrollArea):
         self.formula_gemini.blockSignals(False)
 
     def _update_formula_hint(self) -> None:
-        if (self.provider.value() or "claude") == "gemini":
+        if (self.provider.value() or "claude") == "chatgpt":
+            mid = self.formula_chatgpt.currentData() or ""
+            text = ("Luna быстрее всех и почти не тратит лимит подписки: лучший выбор для формул."
+                    if "luna" in mid else "Формулы идут частыми мелкими запросами: модель сильнее Luna быстрее "
+                                          "расходует лимит подписки.")
+        elif (self.provider.value() or "claude") == "gemini":
             mid = self.formula_gemini.currentData() or ""
             text = ("Формулы идут частыми мелкими запросами: лёгкая Flash-Lite тратит меньше всего лимита."
                     if not mid else "Каждый пакет формул — отдельный запрос к этой модели: следите за её лимитом.")
@@ -765,9 +935,14 @@ class SettingsPage(QScrollArea):
         self._update_provider()
 
     def _update_stt_mode(self) -> None:
-        mode = self.stt_mode.value() or "auto"
-        self.stt_mode_hint.setText(STT_MODE_HINTS[mode])
-        cloud = mode != "local"
+        chain = self.stt_order.chain()
+        self.stt_mode_hint.setText(chain_hint(chain))
+        for w in (self.live_row, self._live_label_title, self.live_chunk, self._live_chunk_title,
+                  self.live_chunk_hint):
+            w.setVisible("gemini" in chain)
+        self._update_live_chunk()
+        self._update_engine_status()
+        cloud = "groq" in chain
         r = self.groq_ring
         for w in (self.groq_key, self.groq_check, self.groq_model, self.groq_chunk, self.groq_info, r.combo,
                   r.add_btn, r.name, r.auto):
@@ -781,6 +956,20 @@ class SettingsPage(QScrollArea):
             label = self._rec_form.labelForField(field)
             if label is not None:
                 label.setEnabled(cloud)
+
+    def _update_live_chunk(self) -> None:
+        self.live_chunk_hint.setText(LIVE_CHUNK_HINTS[self.live_chunk.value() or "balanced"])
+
+    def _update_engine_status(self) -> None:
+        """«нет ключа» on the cards of the order whose key is missing."""
+        order = self.stt_order
+        chain = order.chain()
+        has_groq = bool(self.groq_key.text().strip()) or any(k for _n, k in self.groq_ring.keys)
+        has_gemini = bool(self.gemini_key.text().strip())
+        order.set_status("groq", "" if has_groq else "нет ключа", theme.WARN if "groq" in chain else theme.FAINT)
+        order.set_status("gemini", "" if has_gemini else "нет ключа",
+                         theme.WARN if "gemini" in chain else theme.FAINT)
+        order.set_sub("local", f"Whisper {WHISPER_MODELS.get(self.whisper.value(), '')} на компьютере · без интернета")
 
     def check_groq(self) -> None:
         key = self.groq_key.text().strip()
@@ -800,7 +989,7 @@ class SettingsPage(QScrollArea):
         threading.Thread(target=work, daemon=True).start()
 
     def _apply_groq_status(self, ok: bool, text: str) -> None:
-        self.groq_check.setEnabled(self.stt_mode.value() != "local")
+        self.groq_check.setEnabled("groq" in self.stt_order.chain())
         self.groq_dot.set_color(theme.OK if ok and "недоступна" not in text else theme.ERROR)
         self.groq_dot.setToolTip(text)
         self.groq_info.setText(f"{text}. {GROQ_HINT}" if text else GROQ_HINT)
@@ -827,6 +1016,10 @@ class SettingsPage(QScrollArea):
         s.materials_dir = str(self.materials.folder)
         s.materials_selected = self.materials.selected()
         s.materials_recent = self.materials.recent()
+        s.lectures_selected = self.materials.lectures.selected()
+        s.tg_auto_send = self.tg_card.auto.switch.isChecked()
+        s.tg_quiet = self.tg_card.quiet.switch.isChecked()
+        s.tg_fresh = self.tg_card.fresh.switch.isChecked()
         s.claude_model = self.claude_model.value() or s.claude_model
         s.claude_hidden = [m for m in self._claude_hidden if m != s.claude_model]
         s.llm_provider = self.provider.value() or s.llm_provider
@@ -837,13 +1030,17 @@ class SettingsPage(QScrollArea):
         s.gemini_tier = self.gemini_tier.value() or "auto"
         s.formula_model_claude = self.formula_claude.value() or s.formula_model_claude
         s.formula_model_gemini = self.formula_gemini.currentData() or ""
+        s.chatgpt_model = self.chatgpt_model.currentData() or s.chatgpt_model
+        s.formula_model_chatgpt = self.formula_chatgpt.currentData() or s.formula_model_chatgpt
+        s.chatgpt_models = [list(m) for m in self._cx_models]
         s.hide_taskbar = self.hide_taskbar.isChecked()
         s.plain_cursor = self.plain_cursor.isChecked()
         s.claude_effort = self.effort.value() or s.claude_effort
         s.answer_language = self.answer_lang.currentData()
         s.context = self.context.toPlainText()
         s.whisper_model = self.whisper.value() or s.whisper_model
-        s.stt_mode = self.stt_mode.value() or s.stt_mode
+        s.stt_order, s.stt_off = self.stt_order.order(), self.stt_order.off()
+        s.live_chunk = self.live_chunk.value() or s.live_chunk
         s.groq_keys, s.groq_key_active, s.groq_auto_key = self.groq_ring.result()
         s.groq_api_key = s.groq_keys[s.groq_key_active][1] if s.groq_keys else ""
         s.sync_groq_key()
@@ -877,6 +1074,12 @@ class SettingsPage(QScrollArea):
         if Path(s.materials_dir) != mp.folder:
             mp.set_folder(s.materials_dir)
         mp._selected = set(s.materials_selected)
+        mp.lectures.set_folder(s.transcript_dir)
+        self.tg_card.auto.switch.setChecked(s.tg_auto_send)
+        self.tg_card.quiet.switch.setChecked(s.tg_quiet)
+        self.tg_card.fresh.switch.setChecked(s.tg_fresh)
+        self.tg_card.token.setText(s.tg_token)
+        mp.lectures.set_selected(s.lectures_selected)
         mp.refresh()
         self.claude_model.set_value(s.claude_model)
         self._claude_hidden = list(s.claude_hidden)
@@ -893,6 +1096,11 @@ class SettingsPage(QScrollArea):
         self._update_tier_hint()
         self.formula_claude.set_value(s.formula_model_claude)
         self._fill_formula_models(s.formula_model_gemini)
+        if s.chatgpt_models:
+            self._cx_models = [list(m) for m in s.chatgpt_models]
+        self._fill_cx_models(self.chatgpt_model, s.chatgpt_model)
+        self._fill_cx_models(self.formula_chatgpt, s.formula_model_chatgpt)
+        self.chatgpt_hint.setText(chatgpt_hint(s.chatgpt_model))
         self._update_provider()
         self.hide_taskbar.setChecked(s.hide_taskbar)  # re-emits window_pref with the same value: harmless
         self.plain_cursor.setChecked(s.plain_cursor)
@@ -902,7 +1110,8 @@ class SettingsPage(QScrollArea):
         self.context.setPlainText(s.context)
         self.whisper.set_value(s.whisper_model)
         self._update_whisper_hint()
-        self.stt_mode.set_value(s.stt_mode)
+        self.stt_order.set_state(s.stt_order, s.stt_off)
+        self.live_chunk.set_value(s.live_chunk)
         self.groq_key.setText(s.groq_api_key)
         self.groq_ring.load(s.groq_keys, s.groq_key_active, s.groq_auto_key, s.groq_api_key)
         self.groq_model.set_value(s.groq_model)

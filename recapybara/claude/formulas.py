@@ -136,7 +136,8 @@ class MathFormatter(QObject):
         self._timer.timeout.connect(self._pump)
 
     def set_provider(self, provider: str, model: str, api_key: str = "") -> None:
-        """Claude (Sonnet via Claude Code) or Gemini (a flash-lite model): can change during a session."""
+        """Claude (Sonnet via Claude Code), Gemini (a flash-lite model) or ChatGPT (Luna via Codex): can change during
+        a session."""
         old = self.claude
         if old is not None and old.provider == provider and old.model == model and \
                 (provider != "gemini" or old.api_key == api_key):
@@ -148,6 +149,9 @@ class MathFormatter(QObject):
             from recapybara.claude.gemini import GeminiSession
             session = GeminiSession(self)
             session.gemini_event.connect(self.gemini_event)
+        elif provider == "chatgpt":
+            from recapybara.claude.chatgpt import ChatGPTSession
+            session = ChatGPTSession(self)
         else:
             session = ClaudeSession(self)
         session.configure(model, "low", SYSTEM, [], 0, api_key=api_key)

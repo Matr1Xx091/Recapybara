@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QMenu, QProgre
                                QSizeGrip, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from recapybara.claude import cli as claude_cli
+from recapybara.claude import chatgpt as chatgpt_api
+from recapybara.claude.chatgpt import ChatGPTSession
 from recapybara.core import materials
 from recapybara.core import questions
 from recapybara.core import screenshot
@@ -39,9 +41,10 @@ from recapybara.ui.notify import LogoBell, NotifyPopup, Toast
 from recapybara.ui.session_page import SessionPage
 from recapybara.ui.settings_page import SettingsPage
 
-APP_TITLE = "Recapybara 2.2"
+APP_TITLE = "Recapybara 2.3"
 MODE_TITLES = {"speech": "По речи", "screen": "По экрану", "both": "Речь + экран", "note": "Вопрос"}
-CLAUDE_STATES = {  # {ai} = Claude | Gemini
+AI_NAMES = {"claude": "Claude", "gemini": "Gemini", "chatgpt": "ChatGPT"}
+CLAUDE_STATES = {  # {ai} = Claude | Gemini | ChatGPT
     OFF: ("{ai} выключен", theme.FAINT), STARTING: ("{ai} запускается", theme.WARN),
     WARMING: ("{ai} изучает материалы", theme.WARN), READY: ("{ai} готов", theme.OK),
     BUSY: ("{ai} отвечает", theme.ACCENT), ERROR: ("{ai}: ошибка", theme.ERROR),
@@ -168,7 +171,8 @@ class MainWindow(QWidget):
         self.settings = settings
         self.session: Session | None = None
         # both assistants exist; self.claude is whichever is chosen (Claude Code or Gemini API)
-        self.assistants = {"claude": ClaudeSession(self), "gemini": GeminiSession(self)}
+        self.assistants = {"claude": ClaudeSession(self), "gemini": GeminiSession(self),
+                           "chatgpt": ChatGPTSession(self)}
         self.hotkeys: GlobalHotkeys | None = None
         self.history: list[dict] = []
         self._cleared_answers: list[dict] = []  # answers removed by «Очистить»: kept only for the PDF export
@@ -243,14 +247,46 @@ class MainWindow(QWidget):
         self._tick.timeout.connect(self._update_thinking)
         self._show_setup()
         self._apply_cursor()
+        # the user's Telegram bot: answers to the phone, buttons and questions from it
+        from recapybara.ui.tg_link import TgLink
+        self.tg = TgLink(self)
+        card = self.settings_page.tg_card
+        card.connect_bot.connect(self.tg.connect_token)
+        card.open_bot.connect(self.tg.open_bot)
+        card.unlink.connect(self.tg.unlink)
+        card.new_code.connect(self.tg.new_code)
+        card.auto.toggled.connect(self._on_tg_auto)
+        card.quiet.toggled.connect(lambda on: self._set_tg_flag("tg_quiet", on))
+        card.fresh.toggled.connect(lambda on: self._set_tg_flag("tg_fresh", on))
+        self.page.send_tg.connect(lambda: self.tg.send_entry(
+            self.history[self.view_index] if 0 <= self.view_index < len(self.history) else None))
+        QTimer.singleShot(1200, self.tg.restart)
+
+    def _on_tg_auto(self, on: bool) -> None:
+        self._set_tg_flag("tg_auto_send", on)
+
+    def _set_tg_flag(self, name: str, on: bool) -> None:
+        """Telegram switches apply at once (from the settings card or from the bot)."""
+        setattr(self.settings, name, on)
+        self.settings.save()
+        card = self.settings_page.tg_card
+        sw = {"tg_auto_send": card.auto, "tg_quiet": card.quiet, "tg_fresh": card.fresh}[name]
+        if sw.switch.isChecked() != on:
+            sw.switch.blockSignals(True)
+            sw.switch.setChecked(on)
+            sw.switch.blockSignals(False)
 
     @property
     def claude(self):
-        """The chosen assistant: ClaudeSession or GeminiSession (same interface)."""
+        """The chosen assistant: ClaudeSession, GeminiSession or ChatGPTSession (same interface)."""
         return self.assistants.get(self.settings.llm_provider, self.assistants["claude"])
 
     def _ai(self) -> str:
-        return "Gemini" if self.settings.llm_provider == "gemini" else "Claude"
+        return AI_NAMES.get(self.settings.llm_provider, "Claude")
+
+    def _ai_model(self) -> str:
+        s = self.settings
+        return {"gemini": s.gemini_model, "chatgpt": s.chatgpt_model}.get(s.llm_provider, s.claude_model)
 
     # ================= UI =================
     def _build(self) -> None:
@@ -314,6 +350,7 @@ class MainWindow(QWidget):
         self.whisper_chip.clicked.connect(self._show_stt)
         self.stt_popup = SttPopup(self)
         self.stt_popup.changed.connect(self._on_stt_switch)
+        self.stt_popup.pinned.connect(self._on_stt_pin)
         self.stt_popup.key_picked.connect(self._on_groq_key_picked)
         self._stt_text, self._stt_color = "", theme.FAINT
         self.claude_chip = SttChip()
@@ -358,6 +395,7 @@ class MainWindow(QWidget):
         self.settings_page.opacity_preview.connect(self._preview_opacity)
         self.settings_page.window_pref.connect(self._on_window_pref)
         self.settings_page.test_models.connect(self.run_model_test)
+        self.settings_page.chatgpt_checked.connect(self._on_chatgpt_checked)
         self.primary = QPushButton("Начать сессию")
         self.primary.setObjectName("primary")
         self.primary.setIcon(icons.icon("play", "#0c0f22", 16))
@@ -553,6 +591,8 @@ class MainWindow(QWidget):
                 problem = "Claude Code сейчас недоступен"
             elif s.llm_provider == "gemini" and not s.gemini_api_key:
                 problem = "Ключ Gemini не указан"
+            elif s.llm_provider == "chatgpt" and self.settings_page.chatgpt_state in ("missing", "unauthorized"):
+                problem = "ChatGPT (Codex) сейчас недоступен"
             if problem:
                 self.confirm("Начать без ассистента?", f"{problem}: ответы работать не будут, транскрипт будет. "
                              "Всё равно начать?", "Начать", lambda: self.start_session(True))
@@ -563,6 +603,7 @@ class MainWindow(QWidget):
         self._clear_notes()  # the history is per session
 
         self.session = Session(s, self)
+        self.settings_page.materials.lectures.set_recording(f"{self.session.started:%Y-%m-%d_%H-%M-%S}.txt")
         self.session.level.connect(lambda k, v: self.src[k].bar.set_level(v))
         self.session.source_state.connect(lambda k, st, tip: self.src[k].set_state(st, tip))
         self.session.message.connect(self._on_session_message)
@@ -574,6 +615,7 @@ class MainWindow(QWidget):
         self.session.merged.connect(self._on_merged)
         self.session.groq_event.connect(self._on_groq_event)
         self.session.groq_key_switched.connect(self._on_groq_key_switched)
+        self.session.live_key_switched.connect(self._on_live_key_switched)
         self.groq_usage.session_requests, self.groq_usage.session_audio = 0, 0.0
         fmt = self.session.formatter
         self._apply_formula_provider()
@@ -620,6 +662,7 @@ class MainWindow(QWidget):
         self.session.start()
         self._start_hotkeys()
         self._prepare_claude()
+        self.tg.session_changed("start")
 
     def end_session(self) -> None:
         if not self.session:
@@ -637,6 +680,8 @@ class MainWindow(QWidget):
         self.session.stop()
         self.session.deleteLater()
         self.session = None
+        self.settings_page.materials.lectures.set_recording("")
+        self.tg.session_changed("end")
         self.busy.hide()
         self.banner.hide()
         winstyle.set_topmost(self, False)
@@ -669,6 +714,7 @@ class MainWindow(QWidget):
             self.assistants[old_provider].shutdown()
             self._claude_started = False
             self._forget_before = 0
+            self._reset_limits()
             self.banner.show_message(f"Ответы теперь даёт {self._ai()}.", "info", 5000)
         self._apply_formula_provider()
         self._apply_cursor()
@@ -677,7 +723,8 @@ class MainWindow(QWidget):
             self.session.restart_captures()
         self.session.set_languages(s.languages)
         self.session.set_chunking(s.groq_chunk)
-        self.session.set_stt_mode(s.stt_mode, s.groq_api_key, s.groq_model)
+        self.session.set_live_chunking(s.live_chunk)
+        self.session.set_stt_chain(s.stt_chain(), s.groq_api_key, s.groq_model)
         self._apply_groq_keys()
         self.session.set_local_model(s.whisper_model)
         self.session.set_math(s.math_speech, s.math_formulas, s.stt_terms)
@@ -1075,6 +1122,7 @@ class MainWindow(QWidget):
         self.pause_btn.setIcon(icons.icon("play" if paused else "pause", theme.WARN if paused else theme.TEXT))
         self.pause_btn.setToolTip("Продолжить запись" if paused else "Пауза записи")
         self.tray_pause.setText("Продолжить" if paused else "Пауза")
+        self.tg.session_changed("pause")
         if paused:
             self.banner.show_message("Запись на паузе", "info", log=False)
         elif self.banner.text() == "Запись на паузе":
@@ -1084,9 +1132,8 @@ class MainWindow(QWidget):
     def _on_stt_state(self, text: str, busy: bool) -> None:
         self.busy.setVisible(busy)
         color = chip_color(text, busy)
-        short = text.replace("Загрузка модели Whisper", "ПК: загрузка").split("…")[0].split(" (")[0]
         self._stt_text, self._stt_color = text, color
-        self.whisper_chip.set(short, color, text)
+        self.whisper_chip.set(text, color)
         if self.stt_popup.isVisible():
             self.stt_popup.set_engine(text, color)
         self._refresh_usage()
@@ -1207,11 +1254,12 @@ class MainWindow(QWidget):
     def _prepare_claude(self) -> None:
         rels = self.settings_page.materials.selected()
         folder = self.settings_page.materials.folder
+        lecs = [materials.lecture_material(l) for l in self.settings_page.materials.lectures.selected_lectures()]
         self._materials_gen += 1
         gen = self._materials_gen
-        if rels:
+        if rels or lecs:
             self.claude_chip.set("Готовлю материалы…", theme.WARN)
-        threading.Thread(target=lambda: self._materials_ready.emit(gen, materials.load_many(folder, rels)),
+        threading.Thread(target=lambda: self._materials_ready.emit(gen, materials.load_many(folder, rels) + lecs),
                          daemon=True).start()
 
     def _on_materials(self, gen: int, mats: list) -> None:
@@ -1227,8 +1275,7 @@ class MainWindow(QWidget):
         system = claude_cli.build_system_prompt(s.context, s.answer_language,
                                                 graphics=s.answer_graphics)
         warmup = materials.build_warmup_content(ok) if ok else []
-        model = s.gemini_model if s.llm_provider == "gemini" else s.claude_model
-        self.claude.configure(model, s.claude_effort, system, warmup, materials.total_tokens(ok),
+        self.claude.configure(self._ai_model(), s.claude_effort, system, warmup, materials.total_tokens(ok),
                               api_key=s.gemini_api_key)
         self._apply_gemini_keys()
         if not self._claude_started:
@@ -1245,7 +1292,8 @@ class MainWindow(QWidget):
             self.page.set_ai(self._ai())
         tip = detail
         if state == READY and self._materials:
-            text += f" · {plural(len(self._materials), 'файл', 'файла', 'файлов')}"
+            n = len(self._materials)
+            text += f" · {plural(n, 'материал', 'материала', 'материалов')}"
             tip = "Изучены материалы:\n" + "\n".join(m.rel for m in self._materials)
         if state == WARMING and self._materials:
             text += f" ({len(self._materials)})…"
@@ -1271,7 +1319,7 @@ class MainWindow(QWidget):
         self.gemini_usage.custom = s.gemini_limits
         self.gemini_usage.tier = s.gemini_tier
         self.gemini_usage.key_name = s.gemini_key_name() if len(s.gemini_keys) > 1 else ""
-        self.usage_chip.update_from(self.usage, self.groq_usage, s.stt_mode != "local" and bool(s.groq_api_key),
+        self.usage_chip.update_from(self.usage, self.groq_usage, s.stt_groq_mode() != "local",
                                     provider=s.llm_provider, gemini=self.gemini_usage, gemini_model=s.gemini_model)
         if self.usage_popup.isVisible():
             self._fill_usage()
@@ -1279,7 +1327,7 @@ class MainWindow(QWidget):
     def _fill_usage(self) -> None:
         s = self.settings
         self.usage_popup.fill(self.usage, s.math_formulas, self._limits_checking, self.groq_usage,
-                              s.stt_mode if s.groq_api_key else "local", self._stt_text,
+                              s.stt_groq_mode(), self._stt_text,
                               provider=s.llm_provider, gemini=self.gemini_usage, gemini_model=s.gemini_model,
                               formula_model=self._formula_model())
 
@@ -1336,7 +1384,7 @@ class MainWindow(QWidget):
         s.save()
         self.settings_page.load_from(s)
         if self.session:
-            self.session.set_stt_mode(s.stt_mode, s.groq_api_key, s.groq_model)
+            self.session.set_stt_chain(s.stt_chain(), s.groq_api_key, s.groq_model)
             self._apply_groq_keys()
         self.banner.show_message(f"Groq: теперь ключ «{s.groq_key_name()}».", "info", 3000)
         self._refresh_usage()
@@ -1375,6 +1423,17 @@ class MainWindow(QWidget):
         for target in [self.assistants["gemini"]] + ([self.session.formatter.claude] if self.session else []):
             if hasattr(target, "set_keys"):
                 target.set_keys(s.gemini_keys, s.gemini_key_active, s.gemini_auto_key)
+        if self.session:
+            self.session.set_live_keys(s.gemini_keys, s.gemini_key_active, s.gemini_auto_key)
+
+    def _on_live_key_switched(self, index: int, reason: str) -> None:
+        """Gemini Live moved to another AI Studio key by itself (each project has its own limits)."""
+        s = self.settings
+        if not 0 <= index < len(s.gemini_keys):
+            return
+        why = "ключ отклонён Google" if reason == "auth" else "у ключа закончился лимит"
+        self.banner.show_message(f"Gemini Live: {why} — дальше распознаёт ключ «{s.gemini_keys[index][0]}».",
+                                 "info", 6000)
 
     def _on_key_auto_switched(self, index: int, reason: str) -> None:
         s = self.settings
@@ -1420,6 +1479,8 @@ class MainWindow(QWidget):
     # ================= assistant switcher (Claude / Gemini) =================
     def _formula_model(self) -> str:
         s = self.settings
+        if s.llm_provider == "chatgpt":
+            return s.formula_model_chatgpt
         if s.llm_provider != "gemini":
             return s.formula_model_claude
         return s.formula_model_gemini or pick_lite([m for m, _ in s.gemini_models], s.gemini_model)
@@ -1434,23 +1495,24 @@ class MainWindow(QWidget):
         if not self._toggle_popup(self.ai_popup):
             return
         s = self.settings
-        model = s.gemini_model if s.llm_provider == "gemini" else s.claude_model
-        self.ai_popup.load(s, f"{self.claude_chip.label.text()} · {model}", self.claude_chip.color)
+        self.ai_popup.load(s, f"{self.claude_chip.label.text()} · {self._ai_model()}", self.claude_chip.color)
         self.ai_popup.show_under(self.claude_chip)
         winstyle.exclude_from_capture(self.ai_popup, self.settings.hide_from_capture)
 
     def _on_ai_switch(self, provider: str, model: str, effort: str) -> None:
         s = self.settings
-        old = (s.llm_provider, s.claude_model, s.gemini_model, s.claude_effort)
+        old = (s.llm_provider, s.claude_model, s.gemini_model, s.chatgpt_model, s.claude_effort)
         s.llm_provider = provider or s.llm_provider
         if s.llm_provider == "gemini":
             s.gemini_model = model or s.gemini_model
+        elif s.llm_provider == "chatgpt":
+            s.chatgpt_model = model or s.chatgpt_model
         else:
             s.claude_model = model or s.claude_model
         s.claude_effort = effort or s.claude_effort
         s.save()
         self.settings_page.load_from(s)
-        if old != (s.llm_provider, s.claude_model, s.gemini_model, s.claude_effort):
+        if old != (s.llm_provider, s.claude_model, s.gemini_model, s.chatgpt_model, s.claude_effort):
             self._switch_assistant(old[0])
         self._refresh_usage()
 
@@ -1468,6 +1530,7 @@ class MainWindow(QWidget):
                 prev.shutdown()
             self._claude_started = False
             self._forget_before = 0
+            self._reset_limits()
             self.banner.show_message(f"Ответы теперь даёт {self._ai()}. Материалы, скрины и прошлые ответы "
                                      "он получит вместе со следующим вопросом.", "info", 6000)
         self._apply_formula_provider()
@@ -1477,34 +1540,68 @@ class MainWindow(QWidget):
     def _show_stt(self) -> None:
         if not self.session or not self._toggle_popup(self.stt_popup):
             return
-        self.stt_popup.load(self.settings, self._stt_text, self._stt_color)
+        self.stt_popup.load(self.settings, self._stt_text, self._stt_color, self.session.pinned)
         self.stt_popup.show_under(self.whisper_chip)
         winstyle.exclude_from_capture(self.stt_popup, self.settings.hide_from_capture)
 
-    def _on_stt_switch(self, mode: str, groq_model: str, local_model: str, chunk: str) -> None:
+    def _on_stt_pin(self, engine: str) -> None:
+        """A way picked by hand in the recognition card: the sound goes there now; unpinned — the order again."""
+        if not self.session:
+            return
+        self.session.set_pinned(engine)
+        names = {"gemini": "Gemini Live", "groq": "Groq", "local": "Whisper на ПК"}
+        if engine:
+            self.banner.show_message(f"Сейчас распознаёт {names[engine]} — выбран вручную. Нажмите на булавку ещё "
+                                     "раз, чтобы вернуться к порядку.", "info", 4000, log=False)
+        else:
+            self.banner.show_message("Распознавание снова идёт по порядку.", "info", 3000, log=False)
+
+    def _on_stt_switch(self, order: list, off: list, groq_model: str, local_model: str, chunk: str,
+                       live_chunk: str = "") -> None:
         s = self.settings
-        s.stt_mode = mode or s.stt_mode
+        s.stt_order, s.stt_off = list(order), list(off)
         s.groq_model = groq_model or s.groq_model
         s.whisper_model = local_model or s.whisper_model
         s.groq_chunk = chunk or s.groq_chunk
+        s.live_chunk = live_chunk or s.live_chunk
         s.save()
         self.settings_page.load_from(s)
         if self.session:
             self.session.set_chunking(s.groq_chunk)
-            self.session.set_stt_mode(s.stt_mode, s.groq_api_key, s.groq_model)
+            self.session.set_live_chunking(s.live_chunk)
+            self.session.set_stt_chain(s.stt_chain(), s.groq_api_key, s.groq_model)
             self._apply_groq_keys()
             self.session.set_local_model(s.whisper_model)
         self._refresh_usage()
 
     def _probe_limits(self, force: bool = False) -> None:
-        """The CLI reports limits only with a request: ask Haiku for one digit in the background."""
-        if self.settings.llm_provider != "claude":
+        """Claude Code reports limits only with a request: ask Haiku for one digit in the background. Codex reads
+        the ChatGPT subscription windows from the account for free."""
+        provider = self.settings.llm_provider
+        if provider not in ("claude", "chatgpt"):
             return
         if self._limits_checking or (not force and not usage_stale(self.usage)):
             return
         self._limits_checking = True
         self._refresh_usage()
-        threading.Thread(target=lambda: self._limits_ready.emit(claude_cli.fetch_limits()), daemon=True).start()
+        fetch = chatgpt_api.fetch_limits if provider == "chatgpt" else claude_cli.fetch_limits
+        threading.Thread(target=lambda: self._limits_ready.emit(fetch()), daemon=True).start()
+
+    def _reset_limits(self) -> None:
+        """Another assistant: the subscription windows shown belong to the previous one."""
+        self.usage.limits = {}
+        self.usage.limits_at = 0.0
+        self._probe_limits(force=True)
+
+    def _on_chatgpt_checked(self, r: dict) -> None:
+        s = self.settings
+        if r.get("state") == "ready":
+            s.chatgpt_plan = r.get("plan") or s.chatgpt_plan
+            if r.get("models"):
+                s.chatgpt_models = [list(m) for m in r["models"]]
+            if r.get("limits") and s.llm_provider == "chatgpt":
+                self.usage.set_limits(r["limits"])
+                self._refresh_usage()
 
     def _on_probe_done(self, info) -> None:
         self._limits_checking = False
@@ -1592,18 +1689,24 @@ class MainWindow(QWidget):
     def _on_context(self, tokens: int) -> None:
         self.claude_chip.setToolTip(f"Контекст диалога: ≈{tokens // 1000} тыс. токенов")
 
-    def ask(self, mode: str, asked: str = "") -> None:
+    def ask(self, mode: str, asked: str = "", tg_note: str | None = None) -> None:
+        """tg_note: asked from the Telegram bot (its text for «note», "" for the buttons): the field stays as it is."""
         if not self.session:
             return
-        note = "" if asked else self.page.note.text().strip()  # an auto answer leaves the field alone
+        if tg_note is not None:
+            note = tg_note
+        else:
+            note = "" if asked else self.page.note.text().strip()  # an auto answer leaves the field alone
         minutes = self.page.minutes.value()
         with_text = mode in ("speech", "both", "note")
         with_screen = mode in ("screen", "both")
         transcript, header = self.session.transcript_for_prompt(minutes) if with_text else ("", "")
         if mode == "note" and not note:
             mode = "speech"
+        quiet = tg_note is not None and self.settings.tg_quiet  # asked from the phone: the PC stays as it is
         if mode == "speech" and not transcript and not note and not self.shots:
-            self._show_window_for_answer()
+            if not quiet:
+                self._show_window_for_answer()
             span = f"За последние {minutes} мин" if minutes else "Пока"
             self.page.answer.message(f"{span} в транскрипте ничего нет. Подождите, пока появится "
                                      "речь, увеличьте число минут, напишите вопрос или спросите по экрану.", "warn")
@@ -1618,14 +1721,15 @@ class MainWindow(QWidget):
         self._active_entry = entry
         self.view_index = len(self.history) - 1
         self._ask_started = time.monotonic()
-        if not asked:
+        if not asked and tg_note is None:
             self.page.note.clear()
         self.page.set_model("")
         self.page.set_history(self.view_index, len(self.history))
         self.page.set_busy(True)
         self._tick.start()
         self._update_thinking()
-        self._show_window_for_answer()
+        if not quiet:
+            self._show_window_for_answer()
         self.page.answer.thinking("Делаю скриншот…" if with_screen else f"{self._ai()} думает…")
         q = {"transcript": transcript, "header": header, "minutes": minutes, "note": note, "asked": asked,
              "title": entry["title"],
@@ -1734,6 +1838,8 @@ class MainWindow(QWidget):
             def work():
                 if provider == "gemini":
                     r = model_test.test_gemini(s.gemini_api_key, s.gemini_model)
+                elif provider == "chatgpt":
+                    r = model_test.test_chatgpt(s.chatgpt_model)
                 else:
                     r = model_test.test_claude(s.claude_model)
                 detail = f"ответ за {r['seconds']:.1f} с".replace(".", ",") if r["ok"] else r["error"]
@@ -1745,10 +1851,31 @@ class MainWindow(QWidget):
             threading.Thread(target=work, daemon=True).start()
 
     def _on_session_message(self, text: str, kind: str, ms: int) -> None:
-        if "Groq" in text and kind in ("warn", "error") and self.session:
+        if text.startswith("Gemini Live") and kind in ("warn", "error") and self.session:
+            self.banner.show_message(text, kind, ms, action=("Перезапустить Gemini Live", self._restart_live))
+        elif "Groq" in text and kind in ("warn", "error") and self.session:
             self.banner.show_message(text, kind, ms, action=("Перезапустить Groq", self._restart_groq))
         else:
             self.banner.show_message(text, kind, ms)
+
+    def _restart_live(self) -> None:
+        """«Перезапустить Gemini Live»: forget the last error, then check that a stream opens with the key."""
+        if not self.session:
+            return
+        self.session.restart_live()
+        s = self.settings
+        key, langs = s.gemini_api_key, list(s.languages)
+        self.banner.show_message("Gemini Live перезапущен, проверяю связь и ключ…", "info", 0, log=False)
+
+        def work():
+            from recapybara.audio import gemini_live
+            ok, text = gemini_live.check(key, langs) if key else (False, "ключ Gemini не указан")
+            try:
+                self._verified.emit("live", ok, text)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _restart_groq(self) -> None:
         """«Перезапустить Groq»: a fresh connection, then a check of the key (it costs no audio limit)."""
@@ -1777,6 +1904,13 @@ class MainWindow(QWidget):
         """The check after a restart: «works again» (the restart button is already gone) or «still not working»
         with a fresh restart button."""
         if not self.session:
+            return
+        if what == "live":
+            if ok:
+                self.banner.show_message("Gemini Live снова работает: следующая фраза пойдёт в Gemini.", "ok", 5000)
+            else:
+                self.banner.show_message(f"После перезапуска Gemini Live всё ещё не работает: {detail}", "error",
+                                         15000, action=("Перезапустить Gemini Live ещё раз", self._restart_live))
             return
         if what == "groq":
             if ok:
@@ -1810,10 +1944,16 @@ class MainWindow(QWidget):
         self.page.set_busy(False)
         if self.history and self.history[self.view_index] is e:
             self._render_entry(e)
+        if e is not None:
+            self.tg.finished(e)
 
     def _model_label(self, provider: str, model_id: str) -> str:
         """«Claude Sonnet 5.5» / «Gemini 3.8 Flash» from the id the server answered with."""
-        names = {m: n for m, n in self.settings.gemini_models}
+        names = {m: n for m, n in self.settings.gemini_models + self.settings.chatgpt_models}
+        if provider == "chatgpt":  # «GPT-6.1 Terra», «GPT-6 Luna»
+            import re
+            name = names.get(model_id) or model_id.replace("gpt-", "GPT-")
+            return re.sub(r"^(GPT-[\d.]+)[- ](\w)", lambda m: f"{m.group(1)} {m.group(2).upper()}", name)
         if model_id in names:
             return names[model_id]
         mid = model_id.split("/")[-1]
@@ -1913,6 +2053,15 @@ class MainWindow(QWidget):
             for mid, name in page._gemini_models:
                 jobs.append((f"gemini:{mid}", f"Gemini · ключ «{kname}»", name or mid, mid,
                              lambda mid=mid: model_test.test_gemini(gkey, mid)))
+        if page.chatgpt_state not in ("missing",):
+            for mid, name in page._cx_models:
+                jobs.append((f"chatgpt:{mid}", "ChatGPT · подписка через Codex", name or mid, mid,
+                             lambda mid=mid: model_test.test_chatgpt(mid)))
+        if gkey:
+            langs = page.langs.values()
+            jobs.append(("live:gemini-transcribe-live-1", f"Gemini Live · распознавание речи, ключ «{kname}»",
+                         "Transcribe Live 1", "gemini-transcribe-live-1",
+                         lambda: model_test.test_gemini_live(gkey, langs)))
         keys, active, _auto = page.groq_ring.result()
         rkey = keys[active][1] if keys else ""
         if rkey:
@@ -1921,7 +2070,7 @@ class MainWindow(QWidget):
                              lambda mid=mid: model_test.test_groq(rkey, mid)))
         card = ModelTestCard(jobs)
         self._model_test = {"card": card, "gemini_key": gkey, "groq_key": rkey,
-                            "hidden": set(page._claude_hidden), "gone": set()}
+                            "hidden": set(page._claude_hidden), "gone": set(), "cx_gone": set()}
         card.result.connect(self._on_model_result)
         card.all_done.connect(self._on_model_test_done)
         card.closed.connect(self.overlay.dismiss)
@@ -1934,7 +2083,7 @@ class MainWindow(QWidget):
             return
         prov, mid = jid.split(":", 1)
         if prov == "claude":
-            if r.get("limits"):
+            if r.get("limits") and self.settings.llm_provider == "claude":
                 self.usage.set_limits(r["limits"])
             if r["ok"]:
                 t["hidden"].discard(mid)
@@ -1948,6 +2097,14 @@ class MainWindow(QWidget):
                                              "tokens": r.get("tokens", 0), "key": kid})
             elif r["kind"] == "missing":
                 t["gone"].add(mid)
+                t["card"].mark_removed(jid)
+        elif prov == "chatgpt":
+            if r.get("limits") and self.settings.llm_provider == "chatgpt":
+                self.usage.set_limits(r["limits"])
+            current = (self.settings_page.chatgpt_model.currentData() or self.settings.chatgpt_model,
+                       self.settings_page.formula_chatgpt.currentData() or self.settings.formula_model_chatgpt)
+            if r["kind"] == "missing" and mid not in current:
+                t["cx_gone"].add(mid)
                 t["card"].mark_removed(jid)
         elif prov == "groq" and r["ok"]:
             kid = key_id(t["groq_key"])
@@ -1975,6 +2132,11 @@ class MainWindow(QWidget):
                     s.gemini_model = current
             page._fill_gemini_models(page._gemini_models, current)
             page._fill_formula_models(page.formula_gemini.currentData() or "")
+        if t["cx_gone"]:
+            page._cx_models = [m for m in page._cx_models if m[0] not in t["cx_gone"]]
+            s.chatgpt_models = [list(m) for m in page._cx_models]
+            page._fill_cx_models(page.chatgpt_model, page.chatgpt_model.currentData() or s.chatgpt_model)
+            page._fill_cx_models(page.formula_chatgpt, page.formula_chatgpt.currentData() or s.formula_model_chatgpt)
         s.save()
 
     # ================= export to PDF =================
@@ -2213,6 +2375,8 @@ class MainWindow(QWidget):
     def _refresh_shots(self) -> None:
         self.page.set_shots([{"thumb": s["thumb"], "time": s["time"], "state": self._shot_state(s),
                               "ask": s.get("ask", "")} for s in self.shots])
+        if getattr(self, "tg", None) is not None:
+            self.tg.shots_changed()
 
     def _history_recap(self) -> str:
         items = []

@@ -5,8 +5,10 @@ large PDFs and office files as extracted text, images as images.
 """
 import base64
 import io
+import re
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from PIL import Image
@@ -175,8 +177,15 @@ def build_warmup_content(materials: list[Material]) -> list[dict]:
                            "Это материалы курса/встречи, которые я подготовил заранее. Внимательно изучи их: "
                            "дальше во время лекции я буду присылать транскрипт и скриншоты и задавать вопросы. "
                            "Опирайся на эти материалы, когда вопрос к ним относится."}]
+    if any(m.note == "транскрипт" for m in materials):
+        blocks.append({"type": "text", "text":
+                       "Среди материалов есть транскрипты прошлых лекций (автоматическое распознавание речи, "
+                       "возможны ошибки в словах; «Они» — лектор и другие люди, «Я» — я). По ним видно, что уже "
+                       "прошли и как лектор объясняет: опирайся на них, когда вопрос связан с прошлыми темами."})
     for m in materials:
-        if m.kind == "text":
+        if m.note == "транскрипт":
+            blocks.append({"type": "text", "text": f"=== Транскрипт: {m.rel} ===\n{m.text}"})
+        elif m.kind == "text":
             blocks.append({"type": "text", "text": f"=== Файл: {m.rel} ===\n{m.text}"})
         elif m.kind == "pdf":
             blocks.append({"type": "text", "text": f"=== Файл: {m.rel} (PDF ниже) ==="})
@@ -194,3 +203,111 @@ def format_tokens(n: int) -> str:
     if n < 1000:
         return f"≈{max(n, 1)} токенов"
     return f"≈{n / 1000:.1f} тыс. токенов" if n < 10_000 else f"≈{n // 1000} тыс. токенов"
+
+
+# ---------- transcripts of past lectures ----------
+TRANSCRIPT_LINE = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\] ([^:]{1,20}): (.*)$")
+MONTHS_GEN = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября",
+              "ноября", "декабря")
+MONTHS_SHORT = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
+WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+
+@dataclass
+class Lecture:
+    """One saved transcript (transcripts/2026-12-15_10-33-51.txt)."""
+    name: str            # file name: the key that is remembered in the settings
+    started: datetime
+    seconds: int
+    phrases: int
+    words: int
+    preview: str
+    text: str            # compact text for the assistant: speaker paragraphs, no timestamps
+    mtime: float
+
+    @property
+    def title(self) -> str:
+        return f"Лекция {self.started:%d.%m.%Y, %H:%M}"
+
+    @property
+    def tokens(self) -> int:
+        return _estimate_text_tokens(self.text)
+
+
+def _parse_lecture(path: Path, started: datetime) -> Lecture:
+    raw = _read_text_file(path)
+    times, paras, words, preview = [], [], 0, ""
+    for line in raw.splitlines():
+        m = TRANSCRIPT_LINE.match(line.strip())
+        if not m:
+            continue
+        h, mi, se, who, text = m.groups()
+        text = text.strip()
+        if not text:
+            continue
+        times.append(int(h) * 3600 + int(mi) * 60 + int(se))
+        words += len(text.split())
+        if not preview and len(text.split()) >= 3:
+            preview = text
+        if paras and paras[-1][0] == who:
+            paras[-1][1].append(text)
+        else:
+            paras.append((who, [text]))
+    seconds = 0
+    if len(times) > 1:
+        seconds = (times[-1] - times[0]) % 86400
+    body = "\n".join(f"{who}: {' '.join(parts)}" for who, parts in paras)
+    return Lecture(path.name, started, seconds, len(times), words, preview, body[-TEXT_MAX_CHARS:],
+                   path.stat().st_mtime)
+
+
+_lectures: dict[tuple, Lecture] = {}
+
+
+def scan_lectures(folder: Path) -> list[Lecture]:
+    """Saved transcripts, newest first. Files that are not ours (other names, empty) are skipped."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    out = []
+    for p in folder.glob("*.txt"):
+        try:
+            started = datetime.strptime(p.stem, "%Y-%m-%d_%H-%M-%S")
+            st = p.stat()
+        except (ValueError, OSError):
+            continue
+        key = (str(p), st.st_mtime_ns, st.st_size)
+        lec = _lectures.get(key)
+        if lec is None:
+            try:
+                lec = _parse_lecture(p, started)
+            except OSError:
+                continue
+            _lectures[key] = lec
+        if lec.phrases:
+            out.append(lec)
+    out.sort(key=lambda x: x.started, reverse=True)
+    return out
+
+
+def lecture_material(lec: Lecture) -> Material:
+    return Material(lec.title, "text", lec.tokens, "транскрипт", text=lec.text)
+
+
+def lecture_day(d: datetime, today: datetime | None = None) -> str:
+    """«Сегодня», «Вчера», «Понедельник» (this week) or «15 декабря» / «15 декабря 2025»."""
+    today = (today or datetime.now()).date()
+    delta = (today - d.date()).days
+    if delta == 0:
+        return "Сегодня"
+    if delta == 1:
+        return "Вчера"
+    if 1 < delta < 7:
+        return WEEKDAYS[d.weekday()].capitalize()
+    text = f"{d.day} {MONTHS_GEN[d.month - 1]}"
+    return text if d.year == today.year else f"{text} {d.year}"
+
+
+def format_duration(seconds: int) -> str:
+    m = max(1, round(seconds / 60))
+    return f"{m} мин" if m < 60 else f"{m // 60} ч {m % 60:02d} мин"

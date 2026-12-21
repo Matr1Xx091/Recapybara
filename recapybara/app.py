@@ -4,7 +4,7 @@ from pathlib import Path
 
 from recapybara.core.paths import FROZEN, app_root, resource
 
-APP_NAME = "Recapybara 2.2"
+APP_NAME = "Recapybara 2.3"
 
 
 def setup_cuda_dll_paths() -> None:
@@ -54,7 +54,7 @@ def selftest() -> int:
         from recapybara.claude import cli
         lines.append("Claude Code: " + " | ".join(cli.check_status()))
         st = Settings.load()
-        lines.append(f"Режим распознавания: {st.stt_mode}")
+        lines.append(f"Распознавание по порядку: {' → '.join(st.stt_chain())}")
         if st.groq_api_key:
             from recapybara.audio.groq_stt import GroqClient, GroqError
             try:
